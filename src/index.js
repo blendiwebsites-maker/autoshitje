@@ -306,7 +306,7 @@ if(dealerSlugMatch&&method==='GET'){
 }
 if(p==='/api/home/promotions'&&method==='GET'){
  const [promotions,banners]=await Promise.all([
-  env.DB.prepare("SELECT p.type,p.target_id,p.position,p.ends_at,CASE WHEN p.type='car' THEN c.brand || ' ' || c.model ELSE u.name END AS title FROM as_admin_promotions p LEFT JOIN as_cars c ON p.type='car' AND c.id=p.target_id AND c.status='active' LEFT JOIN as_users u ON p.type='dealer' AND u.id=p.target_id AND u.role='autosallon' WHERE p.enabled=1 AND p.starts_at<=datetime('now') AND p.ends_at>datetime('now') AND ((p.type='car' AND c.id IS NOT NULL) OR (p.type='dealer' AND u.id IS NOT NULL)) ORDER BY p.position LIMIT 20").all(),
+  env.DB.prepare("SELECT p.type,p.target_id,p.position,p.ends_at,CASE WHEN p.type='car' THEN c.brand || ' ' || c.model ELSE u.name END AS title,c.price,c.year,c.km,c.fuel,CASE WHEN p.type='car' THEN c.city ELSE dp.city END AS city,dp.cover_url FROM as_admin_promotions p LEFT JOIN as_cars c ON p.type='car' AND c.id=p.target_id AND c.status='active' LEFT JOIN as_users u ON p.type='dealer' AND u.id=p.target_id AND u.role='autosallon' LEFT JOIN as_dealer_profiles dp ON dp.user_id=u.id WHERE p.enabled=1 AND p.starts_at<=datetime('now') AND p.ends_at>datetime('now') AND ((p.type='car' AND c.id IS NOT NULL) OR (p.type='dealer' AND u.id IS NOT NULL)) ORDER BY p.position LIMIT 20").all(),
   env.DB.prepare('SELECT id,title,image_url,link_url,position FROM as_admin_banners WHERE enabled=1 ORDER BY position LIMIT 10').all()
  ]);return out({promotions:promotions.results||[],banners:banners.results||[]});
 }
