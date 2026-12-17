@@ -93,37 +93,64 @@ async function publishWithPhotos(req,env,u,isAdmin=false){
   return out({ok:true,id:cid,photos:stored.length},201);
  }
 
+const seoOrigin='https://autoshitje.com';
+const seoEsc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function seoHTML(html,title,description,path,image='/social-preview.png'){
+ const canonical=seoOrigin+path;
+ html=html.replace(/<title>[^<]*<\/title>/i,()=>'<title>'+seoEsc(title)+'</title>');
+ for(const [attribute,key,value] of [['name','description',description],['property','og:title',title],['property','og:description',description],['property','og:image',image.startsWith('/')?seoOrigin+image:image],['property','og:url',canonical]]){
+  const re=new RegExp('<meta\\s+'+attribute+'="'+key+'"\\s+content="[^"]*"\\s*\\/?>','i'),tag='<meta '+attribute+'="'+key+'" content="'+seoEsc(value)+'">';
+  html=re.test(html)?html.replace(re,()=>tag):html.replace('</head>',()=>tag+'</head>');
+ }
+ return html.replace(/<link\b[^>]*\brel=["']canonical["'][^>]*>/gi,'').replace('</head>',()=>'<link rel="canonical" href="'+seoEsc(canonical)+'"></head>');
+}
+const seoHeaders={'content-type':'text/html; charset=utf-8','cache-control':'public, max-age=60'};
+const seoMissing=()=>new Response('<!doctype html><html lang="sq"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Nuk u gjet – AutoShitje</title><body style="font:16px system-ui;background:#101217;color:white;padding:28px"><h1>Faqja nuk u gjet</h1><p>Shpallja mund të jetë shitur ose hequr.</p><a style="color:#ff6378" href="/veturat">Shiko veturat e tjera</a></body></html>',{status:404,headers:{...seoHeaders,'x-robots-tag':'noindex'}});
+const seoUnavailable=()=>new Response('Përkohësisht nuk mund të ngarkohet faqja.',{status:503,headers:{'cache-control':'no-store','retry-after':'60'}});
+
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'import-facebook-50-private-seller-2026-12-17'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'ocr-seo-review-2026-12-17'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
 if(brandSlug){
- const brand=brandPages[brandSlug[1]];
- if(!brand)return new Response('Not found',{status:404});
- const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));
- if(!page.ok)return page;
- // Empty brand pages must not be indexed.
- let count=0;
- try{if(env.DB){const r=await env.DB.prepare("SELECT COUNT(*) AS n FROM as_cars WHERE status='active' AND lower(brand)=lower(?)").bind(brand).first();count=Number(r?.n||0)}}catch(e){console.error('brand SEO count',e)}
- const title=`${brand} në shitje në Kosovë | AutoShitje`;
- const description=`Shiko ${brand} në shitje në Kosovë. Krahaso çmimet, vitet dhe kilometrat në AutoShitje.`;
- const escapeHtml=x=>x.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
- const html=(await page.text()).replace(/<title>[^<]*<\/title>/,`<title>${escapeHtml(title)}</title>`).replace(/<meta name="description" content="[^"]*">/,`<meta name="description" content="${escapeHtml(description)}">`);
- return new Response(html,{status:200,headers:{'content-type':'text/html; charset=utf-8','cache-control':'public, max-age=60',...(count?{}:{'x-robots-tag':'noindex, follow'})}});
+ const brand=Object.hasOwn(brandPages,brandSlug[1])?brandPages[brandSlug[1]]:null;if(!brand)return seoMissing();if(!env.DB)return seoUnavailable();
+ try{const r=await env.DB.prepare("SELECT COUNT(*) AS n FROM as_cars WHERE status='active' AND lower(brand)=lower(?)").bind(brand).first();const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!page.ok)return page;
+ return new Response(seoHTML(await page.text(),brand+' në shitje në Kosovë | AutoShitje','Shiko '+brand+' në shitje në Kosovë. Krahaso çmimet, vitet dhe kilometrat.',p),{headers:{...seoHeaders,...(Number(r?.n)>0?{}:{'x-robots-tag':'noindex, follow'})}})}catch(e){return seoUnavailable()}
 }
-if(p==='/sitemap.xml'){
- const origin=url.origin;let locs=[origin+'/'];
- if(env.DB){try{const [a,d]=await Promise.all([env.DB.prepare("SELECT id FROM as_cars WHERE status='active' ORDER BY created_at DESC LIMIT 2000").all(),env.DB.prepare('SELECT slug FROM as_dealer_profiles WHERE slug IS NOT NULL LIMIT 500').all()]);locs.push(...(a.results||[]).map(x=>origin+'/vetura/'+encodeURIComponent(x.id)),...(d.results||[]).map(x=>origin+'/autosallon/'+encodeURIComponent(x.slug)));const b=await env.DB.prepare("SELECT DISTINCT lower(brand) AS brand FROM as_cars WHERE status='active'").all();for(const [slug,name] of Object.entries(brandPages)){if((b.results||[]).some(x=>x.brand===name.toLowerCase()))locs.push(origin+'/vetura/marka/'+slug)}}catch(e){console.error('sitemap',e)}}
- const xml='<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+locs.map(x=>'<url><loc>'+x.replace(/&/g,'&amp;')+'</loc></url>').join('')+'</urlset>';
- return new Response(xml,{headers:{'content-type':'application/xml; charset=utf-8','cache-control':'public, max-age=900'}});
+const sitemapPart=p.match(/^\/sitemap-(cars|dealers)-([1-9]\d{0,5})\.xml$/);
+if(p==='/sitemap.xml'||p==='/sitemap-pages.xml'||sitemapPart){
+ if(!env.DB)return seoUnavailable();const ns='http://www.sitemaps.org/schemas/sitemap/0.9',size=1000;
+ const xml=body=>new Response('<?xml version="1.0" encoding="UTF-8"?>'+body,{headers:{'content-type':'application/xml; charset=utf-8','cache-control':'public, max-age=300'}});
+ const urlset=paths=>'<urlset xmlns="'+ns+'">'+paths.map(x=>'<url><loc>'+seoEsc(seoOrigin+x)+'</loc></url>').join('')+'</urlset>';
+ const cw=" FROM as_cars WHERE status='active'",dw=" FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id WHERE u.role='autosallon'";
+ const list=async(type,offset)=>{const cars=type==='cars';const r=await env.DB.prepare((cars?'SELECT id'+cw:'SELECT u.id,p.slug'+dw)+' ORDER BY '+(cars?'id':'u.id')+' LIMIT ? OFFSET ?').bind(size,offset).all();return (r.results||[]).map(x=>(cars?'/vetura/':'/autosallon/')+encodeURIComponent(cars?x.id:x.slug||x.id))};
+ try{
+  if(sitemapPart){const paths=await list(sitemapPart[1],(Number(sitemapPart[2])-1)*size);return paths.length?xml(urlset(paths)):new Response('Not found',{status:404})}
+  const b=await env.DB.prepare("SELECT DISTINCT lower(brand) AS brand FROM as_cars WHERE status='active'").all();const pages=['/','/veturat','/autosallonet',...Object.entries(brandPages).filter(([,name])=>(b.results||[]).some(x=>x.brand===name.toLowerCase())).map(([slug])=>'/vetura/marka/'+slug)];
+  if(p==='/sitemap-pages.xml')return xml(urlset(pages));
+  const [c,d]=await Promise.all([env.DB.prepare('SELECT COUNT(*) AS n'+cw).first(),env.DB.prepare('SELECT COUNT(*) AS n'+dw).first()]);const nc=Number(c?.n||0),nd=Number(d?.n||0);
+  if(nc<=size&&nd<=size){const [cars,dealers]=await Promise.all([list('cars',0),list('dealers',0)]);return xml(urlset([...pages,...cars,...dealers]))}
+  const maps=['/sitemap-pages.xml'];for(let i=1;i<=Math.ceil(nc/size);i++)maps.push('/sitemap-cars-'+i+'.xml');for(let i=1;i<=Math.ceil(nd/size);i++)maps.push('/sitemap-dealers-'+i+'.xml');return xml('<sitemapindex xmlns="'+ns+'">'+maps.map(x=>'<sitemap><loc>'+seoEsc(seoOrigin+x)+'</loc></sitemap>').join('')+'</sitemapindex>');
+ }catch(e){console.error('sitemap',e);return seoUnavailable()}
 }
-if(/^\/(vetura|autosallon)\/[a-z0-9-]+$/.test(p)){
- const res=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!env.DB||!res.ok)return res;
- let title='AutoShitje — Platforma e veturave',description='Shiko shpallje veturash dhe autosallone në Kosovë.';
- try{if(p.startsWith('/vetura/')){const c=await env.DB.prepare("SELECT brand,model,year,price,city FROM as_cars WHERE id=? AND status='active'").bind(p.split('/')[2]).first();if(c){title=`${c.brand} ${c.model} ${c.year} — AutoShitje`;description=`${c.brand} ${c.model}, viti ${c.year}, ${c.price} €, ${c.city}. Shiko shpalljen në AutoShitje.`}}else{const d=await env.DB.prepare('SELECT u.name,p.city FROM as_dealer_profiles p JOIN as_users u ON u.id=p.user_id WHERE p.slug=?').bind(p.split('/')[2]).first();if(d){title=`${d.name} — AutoShitje`;description=`Shiko veturat e autosallonit ${d.name}, ${d.city||'Kosovë'}, në AutoShitje.`}}}catch(e){console.error('metadata',e)}
- const html=(await res.text()).replace(/<title>[^<]*<\/title>/,`<title>${title.replace(/[&<>"']/g,'')}</title>`).replace(/<meta name="description" content="[^"]*">/,`<meta name="description" content="${description.replace(/[&<>"']/g,'')}">`);
- return new Response(html,{status:res.status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'public, max-age=60'}});
+const detailPath=p.match(/^\/(vetura|autosallon)\/([a-z0-9-]+)\/?$/i);
+if(detailPath){
+ if(!env.DB)return seoUnavailable();
+ try{let title,description,canonical,image='/social-preview.png';const key=detailPath[2];
+ if(detailPath[1].toLowerCase()==='vetura'){
+ const c=await env.DB.prepare("SELECT id,brand,model,year,price,city,photo_key FROM as_cars WHERE id=? AND status='active'").bind(key).first();if(!c)return seoMissing();canonical='/vetura/'+encodeURIComponent(c.id);title=c.brand+' '+c.model+' '+c.year+' — AutoShitje';description=c.brand+' '+c.model+', viti '+c.year+', '+c.price+' €, '+c.city+'. Shiko shpalljen në AutoShitje.';if(c.photo_key)image='/api/photos/'+encodeURIComponent(c.id);
+ }else{
+ const d=await env.DB.prepare("SELECT u.id,u.name,p.city,p.slug FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id WHERE u.role='autosallon' AND (lower(p.slug)=lower(?) OR u.id=?) LIMIT 1").bind(key,key).first();if(!d)return seoMissing();canonical='/autosallon/'+encodeURIComponent(d.slug||d.id);title=d.name+' — AutoShitje';description='Shiko veturat e autosallonit '+d.name+', '+(d.city||'Kosovë')+', në AutoShitje.';
+ }
+ const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!page.ok)return page;return new Response(seoHTML(await page.text(),title,description,canonical,image),{headers:seoHeaders});
+ }catch(e){console.error('detail SEO',e);return seoUnavailable()}
+}
+if(p==='/'||p==='/veturat'||p==='/autosallonet'){
+ const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!page.ok)return page;const titles={'/':'AutoShitje — Platforma e veturave','/veturat':'Vetura në shitje në Kosovë | AutoShitje','/autosallonet':'Autosallonet në Kosovë | AutoShitje'};return new Response(seoHTML(await page.text(),titles[p],'Kërko vetura, krahaso oferta dhe kontakto shitësit në Kosovë.',p),{headers:seoHeaders});
+}
+if(/^\/(?:llogaria|paneli|shpall|favoritet)\/?$/.test(p)||/^\/(?:admin|verify-email|reset-password|car-ocr)(?:\.html)?\/?$/.test(p)){
+ const page=await env.ASSETS.fetch(/^\/(?:llogaria|paneli|shpall|favoritet)\/?$/.test(p)?new Request(new URL('/',url),req):req);const headers=new Headers(page.headers);headers.set('x-robots-tag','noindex, nofollow');headers.set('cache-control','no-store');return new Response(page.body,{status:page.status,headers});
 }
 if(!p.startsWith('/api/')){if(req.method==='GET'&&/^\/(?:veturat|autosallonet|llogaria|paneli|shpall|favoritet)\/?$/.test(p)){return env.ASSETS.fetch(new Request(new URL('/',url),req));}return env.ASSETS.fetch(req);}
 if(!env.DB)return out({error:'D1 binding DB missing'},503);
