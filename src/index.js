@@ -25,6 +25,45 @@ const sessionCookie=(token,max=604800)=>`as_session=${token}; HttpOnly; Secure; 
 async function body(req){if(Number(req.headers.get('content-length')||0)>150000)return null;try{return await req.json()}catch{return null}}
 function sameOrigin(req){try{return new URL(req.headers.get('origin')).origin===new URL(req.url).origin}catch{return false}}
 const safeCar=r=>({id:r.id,brand:r.brand,model:r.model,year:r.year,km:r.km,price:r.price,city:r.city,fuel:r.fuel,gear:r.gear,description:r.description,phone:r.phone,photo_key:r.photo_key,photos:r.photos||[],created_at:r.created_at,seller:r.seller,seller_id:r.user_id,category:r.category||"",customs:r.customs||"",status:r.status||"active",pinned:Number(r.pinned||0)===1});
+// Email authentication. New registrations are staged outside public user tables.
+const MAIL_SCHEMA=[
+ 'CREATE TABLE IF NOT EXISTS as_pending_registration (email TEXT PRIMARY KEY,id TEXT UNIQUE NOT NULL,name TEXT NOT NULL,role TEXT NOT NULL,password_hash TEXT NOT NULL,salt TEXT NOT NULL,token_hash TEXT UNIQUE NOT NULL,expires_at INTEGER NOT NULL)',
+ 'CREATE TABLE IF NOT EXISTS as_verified_email (user_id TEXT PRIMARY KEY REFERENCES as_users(id) ON DELETE CASCADE,email TEXT NOT NULL,verified_at INTEGER NOT NULL)',
+ 'CREATE TABLE IF NOT EXISTS as_email_tokens (user_id TEXT NOT NULL REFERENCES as_users(id) ON DELETE CASCADE,purpose TEXT NOT NULL,email TEXT NOT NULL,token_hash TEXT UNIQUE NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(user_id,purpose))',
+ 'CREATE TABLE IF NOT EXISTS as_mail_limits (k TEXT PRIMARY KEY,n INTEGER NOT NULL,expires_at INTEGER NOT NULL)'
+];
+async function mailSchema(db){await db.batch(MAIL_SCHEMA.map(q=>db.prepare(q)))}
+const mailAddress=v=>typeof v==='string'?v.trim().toLowerCase().slice(0,254):'';
+const validMail=v=>/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(v);
+const mailToken=()=>hex(crypto.getRandomValues(new Uint8Array(32)));
+const mailConfigured=env=>typeof env.RESEND_API_KEY==='string'&&env.RESEND_API_KEY.startsWith('re_');
+const mailUnavailable=()=>out({error:'Dërgimi i emailave përkohësisht nuk është i disponueshëm. Provo më vonë.'},503);
+const invalidLink=()=>out({error:'Linku është i pavlefshëm, i përdorur ose ka skaduar. Kërko një link të ri.'},400);
+const genericMail=()=>out({ok:true,message:'Nëse adresa ka një llogari ose regjistrim të përshtatshëm, do të marrësh një email. Kontrollo edhe Spam.'});
+async function mailCounter(db,key,windowMs,max){const now=Date.now(),bucket=Math.floor(now/windowMs),expires=(bucket+1)*windowMs;const r=await db.prepare('INSERT INTO as_mail_limits(k,n,expires_at) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=n+1 RETURNING n').bind(await sha(key+'|'+bucket),expires).first();return Number(r?.n||0)<=max}
+async function mailAllowed(req,db,email){await db.prepare('DELETE FROM as_mail_limits WHERE expires_at<=?').bind(Date.now()).run();const ip=req.headers.get('CF-Connecting-IP')||'unknown';if(!await mailCounter(db,'send-ip:'+ip,3600000,20))return false;if(!await mailCounter(db,'send-email:'+email,3600000,4))return false;return true}
+async function sendAccountMail(env,email,kind,token){if(!await mailCounter(env.DB,'send-global',86400000,90))return false;const verify=kind!=='reset';const subject=verify?'Konfirmo emailin – AutoShitje':'Rikthe fjalëkalimin – AutoShitje';const path=verify?'/verify-email.html':'/reset-password.html';const link='https://autoshitje.com'+path+'#token='+token;const text=verify?'Përshëndetje!\n\nPër të konfirmuar emailin tënd në AutoShitje, hape linkun më poshtë dhe konfirmo fjalëkalimin e llogarisë. Linku vlen deri në 24 orë.':'Përshëndetje!\n\nPër të vendosur një fjalëkalim të ri në AutoShitje, hape linkun më poshtë. Linku vlen 30 minuta.';try{const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+env.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:env.MAIL_FROM||'AutoShitje <noreply@autoshitje.com>',to:[email],subject,text:text+'\n\n'+link+'\n\nNëse nuk e ke kërkuar këtë veprim, injoroje emailin. Mos ia dërgo linkun dikujt tjetër.\n\nAutoShitje.com'})});if(!r.ok)console.warn('Resend HTTP status',r.status);return r.ok}catch(e){console.warn('Resend connection failed');return false}}
+async function emailVerified(db,userId,email){const row=await db.prepare('SELECT verified_at FROM as_verified_email WHERE user_id=? AND email=?').bind(userId,email).first();return !!row}
+async function issueExistingToken(env,row,purpose){const token=mailToken(),digest=await sha(token),expiry=Date.now()+(purpose==='reset'?1800000:86400000);await env.DB.prepare('INSERT INTO as_email_tokens(user_id,purpose,email,token_hash,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id,purpose) DO UPDATE SET email=excluded.email,token_hash=excluded.token_hash,expires_at=excluded.expires_at').bind(row.id,purpose,row.email,digest,expiry).run();const ok=await sendAccountMail(env,row.email,purpose,token);if(!ok)await env.DB.prepare('DELETE FROM as_email_tokens WHERE token_hash=?').bind(digest).run();return ok}
+async function mailAction(req,env,p){const db=env.DB;await mailSchema(db);const b=await body(req);if(!b)return out({error:'Kërkesë e pavlefshme.'},400);
+ if(p.endsWith('/forgot-password')||p.endsWith('/resend-verification')){
+  if(!mailConfigured(env))return mailUnavailable();const email=mailAddress(b.email);if(!validMail(email))return out({error:'Vendos një email të vlefshëm.'},400);if(!await mailAllowed(req,db,email))return genericMail();const row=await db.prepare('SELECT id,email,is_admin FROM as_users WHERE email=?').bind(email).first();
+  if(p.endsWith('/forgot-password')){if(row&&(!row.is_admin||await emailVerified(db,row.id,row.email)))await issueExistingToken(env,row,'reset');return genericMail()}
+  if(row){if(!await emailVerified(db,row.id,row.email))await issueExistingToken(env,row,'verify');return genericMail()}
+  const pending=await db.prepare('SELECT email,token_hash FROM as_pending_registration WHERE email=? AND expires_at>?').bind(email,Date.now()).first();if(pending){const token=mailToken(),digest=await sha(token);const updated=await db.prepare('UPDATE as_pending_registration SET token_hash=?,expires_at=? WHERE email=? AND token_hash=?').bind(digest,Date.now()+86400000,email,pending.token_hash).run();if(updated.meta.changes)await sendAccountMail(env,email,'verify',token)}return genericMail();
+ }
+ const token=typeof b.token==='string'?b.token:'';if(!/^[a-f0-9]{64}$/.test(token))return invalidLink();const ip=req.headers.get('CF-Connecting-IP')||'unknown';if(!await mailCounter(db,'consume-ip:'+ip,3600000,40)||!await mailCounter(db,'consume-token:'+token,3600000,10))return out({error:'Shumë tentativa. Provo më vonë.'},429);const digest=await sha(token),pass=typeof b.password==='string'?b.password:'';if(pass.length<8||pass.length>128)return out({error:'Fjalëkalimi duhet të ketë 8–128 karaktere.'},400);
+ if(p.endsWith('/verify-email')){
+  const pending=await db.prepare('SELECT * FROM as_pending_registration WHERE token_hash=? AND expires_at>?').bind(digest,Date.now()).first();
+  if(pending){if(await hash(pass,pending.salt)!==pending.password_hash)return out({error:'Fjalëkalimi i regjistrimit nuk përputhet.'},400);const now=Date.now();const r=await db.batch([db.prepare('INSERT OR IGNORE INTO as_users(id,name,email,password_hash,salt,role) SELECT id,name,email,password_hash,salt,role FROM as_pending_registration WHERE token_hash=? AND expires_at>? AND password_hash=?').bind(digest,now,pending.password_hash),db.prepare('INSERT OR IGNORE INTO as_verified_email(user_id,email,verified_at) SELECT u.id,u.email,? FROM as_users u JOIN as_pending_registration p ON p.id=u.id AND p.email=u.email WHERE p.token_hash=? AND p.expires_at>? AND p.password_hash=?').bind(now,digest,now,pending.password_hash),db.prepare('DELETE FROM as_pending_registration WHERE token_hash=? AND EXISTS(SELECT 1 FROM as_verified_email v WHERE v.user_id=as_pending_registration.id AND v.email=as_pending_registration.email)').bind(digest)]);return r[0].meta.changes===1?out({ok:true}):invalidLink()}
+  const row=await db.prepare("SELECT u.id,u.email,u.password_hash,u.salt FROM as_email_tokens t JOIN as_users u ON u.id=t.user_id AND u.email=t.email WHERE t.token_hash=? AND t.purpose='verify' AND t.expires_at>?").bind(digest,Date.now()).first();if(!row)return invalidLink();if(await hash(pass,row.salt)!==row.password_hash)return out({error:'Fjalëkalimi aktual nuk përputhet.'},400);const now=Date.now();const r=await db.batch([db.prepare("INSERT INTO as_verified_email(user_id,email,verified_at) SELECT u.id,u.email,? FROM as_email_tokens t JOIN as_users u ON u.id=t.user_id AND u.email=t.email WHERE t.token_hash=? AND t.purpose='verify' AND t.expires_at>? AND u.password_hash=? ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at").bind(now,digest,now,row.password_hash),db.prepare("DELETE FROM as_email_tokens WHERE token_hash=? AND purpose='verify' AND EXISTS(SELECT 1 FROM as_verified_email v WHERE v.user_id=as_email_tokens.user_id AND v.email=as_email_tokens.email)").bind(digest)]);return r[0].meta.changes===1?out({ok:true}):invalidLink();
+ }
+ if(p.endsWith('/reset-password')){
+  const row=await db.prepare("SELECT u.id,u.email FROM as_email_tokens t JOIN as_users u ON u.id=t.user_id AND u.email=t.email WHERE t.token_hash=? AND t.purpose='reset' AND t.expires_at>?").bind(digest,Date.now()).first();if(!row)return invalidLink();const salt=hex(crypto.getRandomValues(new Uint8Array(16))),pw=await hash(pass,salt),now=Date.now();const valid="SELECT user_id FROM as_email_tokens WHERE token_hash=? AND purpose='reset' AND expires_at>? AND user_id=? AND email=?";const args=[digest,now,row.id,row.email];const r=await db.batch([db.prepare('UPDATE as_users SET password_hash=?,salt=? WHERE email=? AND id IN ('+valid+')').bind(pw,salt,row.email,...args),db.prepare('INSERT INTO as_verified_email(user_id,email,verified_at) SELECT id,email,? FROM as_users WHERE email=? AND id IN ('+valid+') ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at').bind(now,row.email,...args),db.prepare('DELETE FROM as_sessions WHERE user_id IN ('+valid+')').bind(...args),db.prepare("DELETE FROM as_email_tokens WHERE user_id=? AND purpose='verify' AND user_id IN ("+valid+')').bind(row.id,...args),db.prepare("DELETE FROM as_email_tokens WHERE token_hash=? AND purpose='reset'").bind(digest)]);return r[0].meta.changes===1?out({ok:true},200,{'set-cookie':sessionCookie('',0)}):invalidLink();
+ }
+ return out({error:'Nuk u gjet.'},404);
+}
+
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
 if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'pbkdf2-worker-fix'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
@@ -62,18 +101,19 @@ if(!env.DB)return out({error:'D1 binding DB missing'},503);
 try{
 if(method==='POST'&&!sameOrigin(req))return out({error:'Origin not allowed'},403);
 if(p==='/api/auth/register'&&method==='POST'){
- const b=await body(req);if(!b)return out({error:'Invalid request'},400);const name=str(b.name,80),email=str(b.email,254).toLowerCase(),pass=String(b.password||''),role=b.role==='autosallon'?'autosallon':'privat';
- if(name.length<2||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||pass.length<8||pass.length>128)return out({error:'Emri, emaili ose fjalëkalimi nuk është valid (minimumi 8 karaktere).'},400);
- const salt=hex(crypto.getRandomValues(new Uint8Array(16)));const pw=await hash(pass,salt);const uid=id();
- try{await env.DB.prepare('INSERT INTO as_users (id,name,email,password_hash,salt,role) VALUES (?,?,?,?,?,?)').bind(uid,name,email,pw,salt,role).run()}catch(e){console.error('AutoShitje registration insert failed:',e);if(String(e?.message||'').includes('UNIQUE constraint failed: as_users.email'))return out({error:'Ky email është i regjistruar.'},409);throw e}
- const token=id()+id();await env.DB.prepare('INSERT INTO as_sessions (token_hash,user_id,expires_at) VALUES (?,?,?)').bind(await sha(token),uid,Date.now()+604800000).run();return out({ok:true,user:{id:uid,name,email,role}},201,{'set-cookie':sessionCookie(token)});
+ if(!mailConfigured(env))return mailUnavailable();const b=await body(req);if(!b)return out({error:'Kërkesë e pavlefshme.'},400);const name=str(b.name,80),email=mailAddress(b.email),pass=typeof b.password==='string'?b.password:'',role=b.role==='autosallon'?'autosallon':'privat';
+ if(name.length<2||!validMail(email)||pass.length<8||pass.length>128)return out({error:'Emri, emaili ose fjalëkalimi nuk është valid (minimumi 8 karaktere).'},400);
+ await mailSchema(env.DB);if(!await mailAllowed(req,env.DB,email))return out({error:'Shumë kërkesa. Provo më vonë.'},429);if(await env.DB.prepare('SELECT id FROM as_users WHERE email=?').bind(email).first())return out({error:'Ky email është i regjistruar. Kyçu ose rikthe fjalëkalimin.'},409);
+ const salt=hex(crypto.getRandomValues(new Uint8Array(16))),pw=await hash(pass,salt),token=mailToken(),digest=await sha(token);
+ await env.DB.batch([env.DB.prepare('DELETE FROM as_pending_registration WHERE expires_at<=?').bind(Date.now()),env.DB.prepare('INSERT INTO as_pending_registration(email,id,name,role,password_hash,salt,token_hash,expires_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET id=excluded.id,name=excluded.name,role=excluded.role,password_hash=excluded.password_hash,salt=excluded.salt,token_hash=excluded.token_hash,expires_at=excluded.expires_at').bind(email,id(),name,role,pw,salt,digest,Date.now()+86400000)]);
+ if(!await sendAccountMail(env,email,'verify',token))return mailUnavailable();return out({ok:true,verification_required:true,message:'Kontrollo emailin për ta aktivizuar llogarinë.'},201);
 }
 if(p==='/api/auth/login'&&method==='POST'){
  const b=await body(req);if(!b)return out({error:'Invalid request'},400);const email=str(b.email,254).toLowerCase();const r=await env.DB.prepare('SELECT * FROM as_users WHERE email=?').bind(email).first();if(!r||await hash(String(b.password||''),r.salt)!==r.password_hash)return out({error:'Email ose fjalëkalim i gabuar.'},401);
  const blocked=await env.DB.prepare('SELECT user_id FROM as_admin_suspensions WHERE user_id=?').bind(r.id).first();if(blocked)return out({error:'Kjo llogari është pezulluar. Kontakto administratorin.'},403);
- const token=id()+id();await env.DB.prepare('INSERT INTO as_sessions (token_hash,user_id,expires_at) VALUES (?,?,?)').bind(await sha(token),r.id,Date.now()+604800000).run();return out({ok:true,user:{id:r.id,name:r.name,email:r.email,role:r.role}},200,{'set-cookie':sessionCookie(token)});
+ await mailSchema(env.DB);const verified=await emailVerified(env.DB,r.id,r.email);const token=id()+id();await env.DB.prepare('INSERT INTO as_sessions (token_hash,user_id,expires_at) VALUES (?,?,?)').bind(await sha(token),r.id,Date.now()+604800000).run();return out({ok:true,user:{id:r.id,name:r.name,email:r.email,role:r.role,email_verified:verified}},200,{'set-cookie':sessionCookie(token)});
 }
-if(p==='/api/auth/me'&&method==='GET')return out({user:await user(req,env.DB)});
+if(p==='/api/auth/me'&&method==='GET'){const u=await user(req,env.DB);if(u){await mailSchema(env.DB);u.email_verified=await emailVerified(env.DB,u.id,u.email)}return out({user:u})}
 if(p==='/api/auth/logout'&&method==='POST'){const t=cookie(req).as_session;if(t)await env.DB.prepare('DELETE FROM as_sessions WHERE token_hash=?').bind(await sha(t)).run();return out({ok:true},200,{'set-cookie':sessionCookie('',0)})}
 // Account security and owner-only administration.
 if(p==='/api/auth/change-password'&&method==='POST'){
@@ -83,10 +123,10 @@ if(p==='/api/auth/change-password'&&method==='POST'){
  const r=await env.DB.prepare('SELECT password_hash,salt FROM as_users WHERE id=?').bind(u.id).first();
  if(!r||await hash(String(b.currentPassword||''),r.salt)!==r.password_hash)return out({error:'Fjalëkalimi aktual është gabim.'},403);
  const salt=hex(crypto.getRandomValues(new Uint8Array(16)));
- await env.DB.batch([env.DB.prepare('UPDATE as_users SET password_hash=?,salt=? WHERE id=?').bind(await hash(next,salt),salt,u.id),env.DB.prepare('DELETE FROM as_sessions WHERE user_id=?').bind(u.id)]);
+ await mailSchema(env.DB);await env.DB.batch([env.DB.prepare('UPDATE as_users SET password_hash=?,salt=? WHERE id=?').bind(await hash(next,salt),salt,u.id),env.DB.prepare('DELETE FROM as_sessions WHERE user_id=?').bind(u.id),env.DB.prepare('DELETE FROM as_email_tokens WHERE user_id=?').bind(u.id)]);
  return out({ok:true,message:'Fjalëkalimi u ndryshua. Kyçu përsëri.'},200,{'set-cookie':sessionCookie('',0)});
 }
-if((p==='/api/auth/forgot-password'||p==='/api/auth/reset-password')&&method==='POST')return out({error:'Rikthimi me email nuk është aktivizuar.'},503);
+if(['/api/auth/forgot-password','/api/auth/reset-password','/api/auth/resend-verification','/api/auth/verify-email'].includes(p)&&method==='POST')return await mailAction(req,env,p);
 if(p.startsWith('/api/admin/')){
  const u=await user(req,env.DB);if(!u||u.is_admin!==1)return out({error:'Vetëm administratori.'},403);
  if(p==='/api/admin/summary'&&method==='GET'){
@@ -160,7 +200,7 @@ if(p.startsWith('/api/admin/')){
   await env.DB.prepare('DELETE FROM as_admin_banners WHERE id=?').bind(b.id).run();await env.DB.prepare('INSERT INTO as_admin_audit(actor_id,action,target_type,target_id,details) VALUES (?,?,?,?,?)').bind(u.id,'banner_remove','banner',b.id,'').run();return out({ok:true});
  }
  if(p==='/api/admin/users'&&method==='GET'){
-  const r=await env.DB.prepare('SELECT u.id,u.name,u.email,u.role,u.is_admin,u.created_at,CASE WHEN x.user_id IS NULL THEN 0 ELSE 1 END AS suspended FROM as_users u LEFT JOIN as_admin_suspensions x ON x.user_id=u.id ORDER BY u.created_at DESC LIMIT 200').all();return out({users:r.results||[]});
+  await mailSchema(env.DB);const r=await env.DB.prepare('SELECT u.id,u.name,u.email,u.role,u.is_admin,u.created_at,CASE WHEN x.user_id IS NULL THEN 0 ELSE 1 END AS suspended,CASE WHEN v.user_id IS NULL THEN 0 ELSE 1 END AS email_verified FROM as_users u LEFT JOIN as_admin_suspensions x ON x.user_id=u.id LEFT JOIN as_verified_email v ON v.user_id=u.id AND v.email=u.email ORDER BY u.created_at DESC LIMIT 200').all();return out({users:r.results||[]});
  }
  if(p==='/api/admin/cars'&&method==='GET'){
   const r=await env.DB.prepare('SELECT c.id,c.brand,c.model,c.status,c.created_at,u.email FROM as_cars c JOIN as_users u ON u.id=c.user_id ORDER BY c.created_at DESC LIMIT 200').all();return out({cars:r.results||[]});
