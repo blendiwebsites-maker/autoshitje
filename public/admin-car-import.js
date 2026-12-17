@@ -6,6 +6,24 @@ const fields=form.elements, photos=[], urls=[];let main=0,busy=false,ocr=null,cr
 const brandNames=['Mercedes-Benz','Land Rover','Volkswagen','Alfa Romeo','Range Rover','Mercedes','Citroën','Chevrolet','Mitsubishi','Renault','Peugeot','Hyundai','Škoda','Skoda','Toyota','Nissan','Porsche','Suzuki','Mazda','Subaru','Dacia','Honda','Volvo','Tesla','Ford','Fiat','Opel','Seat','Audi','BMW','Kia','VW','Mini','Jeep','Smart','Jaguar'];
 const norm=s=>String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
 function numbers(v){if(!v)return '';const raw=String(v).trim().replace(/\s/g,'');if(/^\d+$/.test(raw))return raw;if(/^\d{1,3}(?:[.,]\d{3})+$/.test(raw))return raw.replace(/[.,]/g,'');return ''}
+function asDescriptionLines(raw){
+ let s=String(raw||'').replace(/\r\n?/g,'\n').trim();
+ if(!s)return [];
+ s=s.replace(/[ \t]+(?=\n)/g,'').replace(/\n[ \t]+/g,'\n')
+ .replace(/[ \t]*\*[ \t]+(?=\S)/g,'\n• ')
+ .replace(/[ \t]+(?=[✅✔☑🔴🟢🔵💳📞☎📱])/gu,'\n')
+ .replace(/[ \t]+(?=(?:Dritat automatike|Vetura (?:është|eshte)|E garantuar|I sapo ardhun|I sapo ardhur|Mund[eë]si kontrollimi|Mund[eë]si (?:BLERJE|blerje) ME LIZING|NR\.?\s*KONTAKT|NUMRI I KONTAKTIT|Viber\s+Whats?ch?ap)\b)/gi,'\n');
+ return s.split('\n').map(x=>x.trim()).filter(Boolean);
+}
+function asTransmission(n){
+ const values=new Set();
+ const collect=v=>{if(v)values.add(/^manual/i.test(v)?'Manual':'Automatik')};
+ for(const m of n.matchAll(/\b(?:kambio(?:ja)?|nd[eë]rruesi|nderrues|menyra e nderrimit|transmisioni|transmission|gearbox|marsh(?:et)?|menjac)\s*[:=–-]?\s*(manual(?:e)?|automatik(?:e)?|automatic)\b/g))collect(m[1]);
+ for(const m of n.matchAll(/(?:^|\n)\s*(manual(?:e)?|automatik(?:e)?|automatic)\s*(?=\n|$)/g))collect(m[1]);
+ if(values.size===1)return [...values][0];if(values.size>1)return '';
+ const manual=/\bmanual(?:e)?\b/.test(n),auto=/\b(?:automatik|automatic)\b/.test(n);
+ return manual===auto?'':manual?'Manual':'Automatik';
+}
 function parseCarText(raw){const text=String(raw||'').slice(0,20000),n=norm(text),out={};const put=(k,v)=>{if(v!==undefined&&v!==null&&v!=='')out[k]=String(v).trim()};const labeled=(name)=>text.match(new RegExp('(?:^|\\n)\\s*(?:'+name+')\\s*[:=–-]\\s*([^\\n]{1,70})','i'))?.[1]?.trim();const escaped=x=>x.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
  let brand=labeled('marka|brand');if(brand){brand=brandNames.find(x=>norm(x)===norm(brand))||brand;put('brand',brand==='VW'?'Volkswagen':brand==='Mercedes-Benz'?'Mercedes':brand==='Škoda'?'Skoda':brand)}else{for(const x of brandNames){if(new RegExp('(?:^|[^a-z0-9])'+escaped(norm(x))+'(?=$|[^a-z0-9])','i').test(n)){put('brand',x==='VW'?'Volkswagen':x==='Mercedes-Benz'?'Mercedes':x==='Škoda'?'Skoda':x);brand=x;break}}}
  const model=labeled('modeli|model');if(model)put('model',model);else if(brand){for(const line of text.split(/\n/)){const idx=norm(line).indexOf(norm(brand));if(idx<0)continue;const tail=line.slice(idx+brand.length).replace(/^\s*[-:–]?\s*/,'').split(/\b(?:19[5-9]\d|20[0-2]\d|km|dizel|diesel|benzin[ëe]?|automatik|manual)\b|[€|,;•]/i)[0].trim();if(tail&&tail.length<=40&&/^[\p{L}\p{N}][\p{L}\p{N} .+-]*$/u.test(tail)&&!/(?:shitet|shes|n[eë] shitje|kontakt|çmim|price)/i.test(tail)){put('model',tail);break}}}
@@ -13,10 +31,10 @@ function parseCarText(raw){const text=String(raw||'').slice(0,20000),n=norm(text
  const km=n.match(/(?:kilometr(?:a[tz]?|azhi)?|kilometrazhi|km)\s*[:=–-]?\s*(\d[\d., ]{0,12})/)?.[1]||n.match(/\b(\d[\d., ]{0,12})\s*km\b/)?.[1];put('km',numbers(km));
  const price=n.match(/(?:cmimi|cmim|price)\s*[:=–-]?\s*(?:€\s*)?(\d[\d., ]{0,12})/)?.[1]||n.match(/\b(\d[\d., ]{0,12})\s*(?:€|eur\b|euro\b)/)?.[1]||n.match(/€\s*(\d[\d., ]{0,12})/)?.[1];put('price',numbers(price));
  const phone=text.match(/(?:tel(?:efoni)?|kontakt(?:i)?|whatsapp|viber)\s*[:=–-]?\s*(\+?\d[\d ()-]{6,22}\d)/i)?.[1]||text.match(/(?:\+383|00383|0[234][0-9])\s*\d{2,3}[ -]?\d{3}[ -]?\d{0,3}(?!\d)/)?.[0];if(phone&&phone.replace(/\D/g,'').length>=8&&phone.replace(/\D/g,'').length<=15)put('phone',phone);
- const fuel=/\b(?:elektrik|electric)\b/.test(n)?'Elektrik':/\b(?:hibrid|hybrid)\b/.test(n)?'Hibrid':/\b(?:benzin[ae]?|petrol)\b.*\b(?:gaz|lpg)\b/.test(n)?'Benzinë + Gaz':/\b(?:dizel|diesel|nafte)\b/.test(n)?'Dizel':/\b(?:benzine|benzina|petrol)\b/.test(n)?'Benzinë':'';put('fuel',fuel);put('gear',/\b(?:automatik|automatic|automatike)\b/.test(n)?'Automatik':/\b(?:manual|manuale)\b/.test(n)?'Manual':'');put('customs',/\bpa dogan[e]?\b/.test(n)?'Pa doganë':/\b(?:me dogane te paguar|dogana e paguar|doganuar)\b/.test(n)?'Me doganë të paguar':/\b(?:regjistrim rks|targa rks)\b/.test(n)?'Me regjistrim RKS':'');
+ const fuel=/\b(?:elektrik|electric)\b/.test(n)?'Elektrik':/\b(?:hibrid|hybrid)\b/.test(n)?'Hibrid':/\b(?:benzin[ae]?|petrol)\b.*\b(?:gaz|lpg)\b/.test(n)?'Benzinë + Gaz':/\b(?:dizel|diesel|nafte)\b/.test(n)?'Dizel':/\b(?:benzine|benzina|petrol)\b/.test(n)?'Benzinë':'';put('fuel',fuel);put('gear',asTransmission(n));put('customs',/\bpa dogan[e]?\b/.test(n)?'Pa doganë':/\b(?:me dogane te paguar|dogana e paguar|doganuar)\b/.test(n)?'Me doganë të paguar':/\b(?:regjistrim rks|targa rks)\b/.test(n)?'Me regjistrim RKS':'');
  const cities=Array.from(fields.city.options).map(x=>x.value).filter(Boolean).sort((a,b)=>b.length-a.length);const city=labeled('qyteti|komuna|lokacioni|location');if(city){put('city',cities.find(x=>norm(x)===norm(city)))}else for(const c of cities){const name=escaped(norm(c));if(new RegExp('(?:^|\\n)\\s*'+name+'\\s*(?=$|\\n)','i').test(n)||new RegExp('(?:^|[^a-z0-9])(?:ne|lokacioni|komuna|qyteti)\\s*[:–-]?\\s*'+name+'(?=$|[^a-z0-9])','i').test(n)){put('city',c);break}}
  const cat=labeled('kategoria|category');if(cat)put('category',Array.from(fields.category.options).find(x=>norm(x.value)===norm(cat))?.value);
- const description=text.match(/(?:^|\n)\s*(?:përshkrimi|pershkrimi|description)\s*[:=–-]\s*([\s\S]{1,2500})/i)?.[1];if(description)put('description',description);return out;
+ const description=text.match(/(?:^|\n)\s*(?:përshkrimi|pershkrimi|description)\s*[:=–-]\s*([\s\S]{1,2500})/i)?.[1];const source=description||(out.brand&&(out.year||out.km)?text.split(/\n/).filter(line=>!/^\s*(?:like|comment|share|p[eë]lqe|komento|shp[eë]rndaj|see more|shiko m[eë] shum[eë])\s*$/i.test(line)).join('\n'):'');if(source)put('description',asDescriptionLines(source).join('\n').slice(0,2500));return out;
 }
 window.asParseCarText=parseCarText;
 function fill(){const data=parseCarText($('as-ocr-text').value);let count=0;for(const [k,v] of Object.entries(data)){const el=fields[k];if(!el||!v)continue;if(el.value&&el.value!==v)continue;el.value=v;if(el.value)count++}const missing=['brand','model','year','km','price','city','phone'].filter(x=>!fields[x].value);$('as-ocr-status').textContent=count+' fusha të lexuara. '+(missing.length?'Plotëso fushat e zbrazëta dhe kontrollo saktësinë.':'Kontrollo të gjitha të dhënat para publikimit.');}
