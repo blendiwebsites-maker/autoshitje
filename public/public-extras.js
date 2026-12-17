@@ -1,1 +1,0 @@
-(async()=>{try{const day=new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Belgrade'}),key='gp-view-'+day;if(!sessionStorage.getItem(key)){const r=await fetch('/api/view',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(r.ok)sessionStorage.setItem(key,'1')}}catch{}})();
