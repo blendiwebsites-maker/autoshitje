@@ -108,6 +108,10 @@ const seoHeaders={'content-type':'text/html; charset=utf-8','cache-control':'pub
 const seoMissing=()=>new Response('<!doctype html><html lang="sq"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Nuk u gjet – AutoShitje</title><body style="font:16px system-ui;background:#101217;color:white;padding:28px"><h1>Faqja nuk u gjet</h1><p>Shpallja mund të jetë shitur ose hequr.</p><a style="color:#ff6378" href="/veturat">Shiko veturat e tjera</a></body></html>',{status:404,headers:{...seoHeaders,'x-robots-tag':'noindex'}});
 const seoUnavailable=()=>new Response('Përkohësisht nuk mund të ngarkohet faqja.',{status:503,headers:{'cache-control':'no-store','retry-after':'60'}});
 
+async function reportSchema(db){
+ await db.prepare("CREATE TABLE IF NOT EXISTS as_listing_reports (id TEXT PRIMARY KEY,car_id TEXT NOT NULL,reporter_id TEXT NOT NULL,reason TEXT NOT NULL,details TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending',created_at INTEGER NOT NULL,resolved_at INTEGER,resolved_by TEXT,UNIQUE(car_id,reporter_id))").run();
+}
+const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
 if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'ocr-seo-review-2026-12-17'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
@@ -185,8 +189,26 @@ if(p==='/api/auth/change-password'&&method==='POST'){
  return out({ok:true,message:'Fjalëkalimi u ndryshua. Kyçu përsëri.'},200,{'set-cookie':sessionCookie('',0)});
 }
 if(['/api/auth/forgot-password','/api/auth/reset-password','/api/auth/resend-verification','/api/auth/verify-email'].includes(p)&&method==='POST')return await mailAction(req,env,p);
+if(p==='/api/reports'&&method==='POST'){
+ const u=await user(req,env.DB);if(!u)return out({error:'Kyçu për të raportuar shpalljen.'},401);
+ const b=await body(req);const carId=String(b?.carId||''),reason=String(b?.reason||''),details=String(b?.details||'').trim();
+ if(!/^[0-9a-f-]{36}$/.test(carId)||!reportReasons.includes(reason)||details.length>500||(reason==='other'&&!details))return out({error:'Plotëso arsyen e raportimit.'},400);
+ const car=await env.DB.prepare("SELECT id,user_id FROM as_cars WHERE id=? AND status='active'").bind(carId).first();if(!car)return out({error:'Shpallja nuk është më aktive.'},404);if(car.user_id===u.id)return out({error:'Nuk mund të raportosh shpalljen tënde.'},400);
+ await reportSchema(env.DB);const existing=await env.DB.prepare('SELECT id FROM as_listing_reports WHERE car_id=? AND reporter_id=?').bind(carId,u.id).first();if(existing)return out({ok:true,already:true});
+ await mailSchema(env.DB);if(!await mailCounter(env.DB,'report-user:'+u.id,86400000,10))return out({error:'Ke arritur kufirin ditor të raportimeve.'},429);
+ await env.DB.prepare('INSERT OR IGNORE INTO as_listing_reports(id,car_id,reporter_id,reason,details,created_at) VALUES(?,?,?,?,?,?)').bind(id(),carId,u.id,reason,details,Date.now()).run();return out({ok:true},201);
+}
 if(p.startsWith('/api/admin/')){
  const u=await user(req,env.DB);if(!u||u.is_admin!==1)return out({error:'Vetëm administratori.'},403);
+ if(p==='/api/admin/reports'&&method==='GET'){
+  await reportSchema(env.DB);const status=url.searchParams.get('status')||'pending';if(!['pending','resolved','dismissed','all'].includes(status))return out({error:'Status i pavlefshëm.'},400);
+  const offset=Math.max(0,Math.min(100000,Math.trunc(Number(url.searchParams.get('offset'))||0)));const where=" FROM as_listing_reports r LEFT JOIN as_cars c ON c.id=r.car_id WHERE (?='all' OR r.status=?)";const [rows,total]=await Promise.all([env.DB.prepare('SELECT r.id,r.car_id,r.reason,r.details,r.status,r.created_at,r.resolved_at,c.brand,c.model,c.status AS car_status'+where+' ORDER BY r.created_at DESC,r.id DESC LIMIT 50 OFFSET ?').bind(status,status,offset).all(),env.DB.prepare('SELECT COUNT(*) AS n'+where).bind(status,status).first()]);return out({reports:rows.results||[],total:Number(total?.n||0)});
+ }
+ const reportAction=p.match(/^\/api\/admin\/reports\/([0-9a-f-]{36})$/);
+ if(reportAction&&method==='POST'){
+  const b=await body(req);if(!['resolved','dismissed'].includes(b?.status))return out({error:'Veprim i pavlefshëm.'},400);await reportSchema(env.DB);
+  const r=await env.DB.prepare("UPDATE as_listing_reports SET status=?,resolved_at=?,resolved_by=? WHERE id=? AND status='pending'").bind(b.status,Date.now(),u.id,reportAction[1]).run();return r.meta?.changes?out({ok:true}):out({error:'Raportimi nuk është më në pritje.'},404);
+ }
  if(p==='/api/admin/summary'&&method==='GET'){
   const [users,cars,dealers,active,sold]=await Promise.all([env.DB.prepare('SELECT COUNT(*) AS n FROM as_users').first(),env.DB.prepare('SELECT COUNT(*) AS n FROM as_cars').first(),env.DB.prepare("SELECT COUNT(*) AS n FROM as_users WHERE role='autosallon'").first(),env.DB.prepare("SELECT COUNT(*) AS n FROM as_cars WHERE status='active'").first(),env.DB.prepare("SELECT COUNT(*) AS n FROM as_cars WHERE status='sold'").first()]);await mailSchema(env.DB);const [verified,pending,livePromos]=await Promise.all([env.DB.prepare('SELECT COUNT(*) AS n FROM as_verified_email v JOIN as_users u ON u.id=v.user_id AND u.email=v.email').first(),env.DB.prepare('SELECT COUNT(*) AS n FROM as_pending_registration WHERE expires_at>?').bind(Date.now()).first(),env.DB.prepare("SELECT COUNT(*) AS n FROM as_admin_promotions p LEFT JOIN as_cars c ON p.type='car' AND c.id=p.target_id LEFT JOIN as_users u ON p.type='dealer' AND u.id=p.target_id WHERE p.enabled=1 AND p.starts_at<=datetime('now') AND p.ends_at>datetime('now') AND ((p.type='car' AND c.status='active') OR (p.type='dealer' AND u.role='autosallon'))").first()]);return out({users:users.n,cars:cars.n,dealers:dealers.n,active:active.n,sold:sold.n,deleted:Math.max(0,Number(cars.n)-Number(active.n)-Number(sold.n)),verified:verified.n,pending:pending.n,livePromos:livePromos.n});
  }
