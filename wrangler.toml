@@ -13,7 +13,7 @@ database_id = "fd62c854-fe92-48a2-aecc-4e8bb3443eaa"
 binding = "PHOTOS"
 bucket_name = "autoshitje-photos"
 [vars]
-SEO_LIVE = "0"
+SEO_LIVE = "1"
 [observability.logs]
 enabled = true
 invocation_logs = true
