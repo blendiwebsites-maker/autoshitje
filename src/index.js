@@ -24,7 +24,7 @@ async function user(req,db){const token=cookie(req).as_session;if(!token)return 
 const sessionCookie=(token,max=604800)=>`as_session=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${max}`;
 async function body(req){if(Number(req.headers.get('content-length')||0)>150000)return null;try{return await req.json()}catch{return null}}
 function sameOrigin(req){try{return new URL(req.headers.get('origin')).origin===new URL(req.url).origin}catch{return false}}
-const safeCar=r=>({id:r.id,brand:r.brand,model:r.model,year:r.year,km:r.km,price:r.price,city:r.city,fuel:r.fuel,gear:r.gear,description:r.description,phone:r.phone,photo_key:r.photo_key,photos:r.photos||[],created_at:r.created_at,seller:r.seller,seller_id:r.user_id,category:r.category||"",customs:r.customs||"",status:r.status||"active",pinned:Number(r.pinned||0)===1});
+const safeCar=r=>({id:r.id,brand:r.brand,model:r.model,year:r.year,km:r.km,price:r.price,city:r.city,fuel:r.fuel,gear:r.gear,description:r.description,phone:r.phone,photo_key:r.photo_key,photos:r.photos||[],created_at:r.created_at,seller:r.seller_role==='autosallon'&&!Number(r.seller_is_admin)?r.seller:'Person privat',seller_id:r.user_id,category:r.category||"",customs:r.customs||"",status:r.status||"active",pinned:Number(r.pinned||0)===1});
 // Email authentication. New registrations are staged outside public user tables.
 const MAIL_SCHEMA=[
  'CREATE TABLE IF NOT EXISTS as_pending_registration (email TEXT PRIMARY KEY,id TEXT UNIQUE NOT NULL,name TEXT NOT NULL,role TEXT NOT NULL,password_hash TEXT NOT NULL,salt TEXT NOT NULL,token_hash TEXT UNIQUE NOT NULL,expires_at INTEGER NOT NULL)',
@@ -94,7 +94,7 @@ async function publishWithPhotos(req,env,u,isAdmin=false){
  }
 
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'import-facebook-50-2026-12-17'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'import-facebook-50-private-seller-2026-12-17'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -280,7 +280,7 @@ if(p==='/api/account/delete-request'&&method==='POST'){
 }
 if(p==='/api/favorites'&&method==='GET'){
  const u=await user(req,env.DB);if(!u)return out({ids:[]});
- const r=await env.DB.prepare("SELECT c.*,seller.name AS seller FROM as_favorites f JOIN as_cars c ON c.id=f.car_id JOIN as_users seller ON seller.id=c.user_id WHERE f.user_id=? AND c.status='active' ORDER BY c.created_at DESC,c.id DESC").bind(u.id).all();const cars=(await attachPhotos(r.results||[])).map(safeCar);return out({ids:cars.map(x=>x.id),cars});
+ const r=await env.DB.prepare("SELECT c.*,seller.name AS seller,seller.role AS seller_role,seller.is_admin AS seller_is_admin FROM as_favorites f JOIN as_cars c ON c.id=f.car_id JOIN as_users seller ON seller.id=c.user_id WHERE f.user_id=? AND c.status='active' ORDER BY c.created_at DESC,c.id DESC").bind(u.id).all();const cars=(await attachPhotos(r.results||[])).map(safeCar);return out({ids:cars.map(x=>x.id),cars});
 }
 if(p==='/api/favorites'&&method==='POST'){
  const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);const b=await body(req);
@@ -393,12 +393,12 @@ if(p==='/api/dealers'&&method==='GET'){
 async function attachPhotos(rows){if(!rows.length)return rows;const ids=rows.map(x=>x.id),by=new Map();for(let i=0;i<ids.length;i+=80){const group=ids.slice(i,i+80),marks=group.map(()=>'?').join(',');const found=await env.DB.prepare(`SELECT car_id,photo_key FROM as_car_photos WHERE car_id IN (${marks}) ORDER BY position ASC,created_at ASC`).bind(...group).all();for(const x of found.results||[]){if(!by.has(x.car_id))by.set(x.car_id,[]);by.get(x.car_id).push(x.photo_key)}}return rows.map(r=>({...r,photos:by.get(r.id)||(r.photo_key?[r.photo_key]:[])}))}
 if(method==='GET'&&/^\/api\/cars\/[0-9a-f-]{36}$/.test(p)){
  const carId=p.split('/')[3];
- const r=await env.DB.prepare("SELECT c.*,u.name AS seller FROM as_cars c JOIN as_users u ON u.id=c.user_id WHERE c.id=? AND c.status='active'").bind(carId).first();
+ const r=await env.DB.prepare("SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin FROM as_cars c JOIN as_users u ON u.id=c.user_id WHERE c.id=? AND c.status='active'").bind(carId).first();
  if(!r)return out({error:'Vetura nuk u gjet.'},404);
  return out({car:safeCar((await attachPhotos([r]))[0])});
 }
 if(p==='/api/cars'&&method==='GET'){
- const rawLimit=Number(url.searchParams.get('limit'));const rawOffset=Number(url.searchParams.get('offset'));const limit=Number.isFinite(rawLimit)&&rawLimit>0?Math.min(500,Math.max(1,Math.trunc(rawLimit))):50;const offset=Number.isFinite(rawOffset)&&rawOffset>=0?Math.min(100000,Math.trunc(rawOffset)):0;let sql='SELECT c.*,u.name AS seller FROM as_cars c JOIN as_users u ON c.user_id=u.id WHERE c.status=\'active\'';const args=[];
+ const rawLimit=Number(url.searchParams.get('limit'));const rawOffset=Number(url.searchParams.get('offset'));const limit=Number.isFinite(rawLimit)&&rawLimit>0?Math.min(500,Math.max(1,Math.trunc(rawLimit))):50;const offset=Number.isFinite(rawOffset)&&rawOffset>=0?Math.min(100000,Math.trunc(rawOffset)):0;let sql='SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin FROM as_cars c JOIN as_users u ON c.user_id=u.id WHERE c.status=\'active\'';const args=[];
  const dealer=str(url.searchParams.get('dealer'),80);if(dealer){if(!/^[0-9a-f-]{36}$/.test(dealer))return out({error:'Autosallon i pavlefshëm.'},400);sql+=' AND c.user_id=?';args.push(dealer)}const rawIds=url.searchParams.get('ids');if(rawIds!==null){const ids=[...new Set(rawIds.split(',').filter(x=>/^[0-9a-f-]{36}$/.test(x)))].slice(0,48);if(!ids.length)return out({cars:[],hasMore:false,nextOffset:0,total:0});sql+=' AND c.id IN ('+ids.map(()=>'?').join(',')+')';args.push(...ids)}for(const k of ['brand','model','city','fuel','gear','category','customs']){const v=str(url.searchParams.get(k),70);if(v){sql+=` AND lower(c.${k})=lower(?)`;args.push(v)}}const q=str(url.searchParams.get('q'),120);if(q){sql+=" AND instr(lower(c.brand||' '||c.model||' '||c.city),lower(?))>0";args.push(q)}for(const [key,op] of [['minPrice','>='],['maxPrice','<='],['minYear','>='],['maxYear','<='],['minKm','>='],['maxKm','<=']]){const val=url.searchParams.get(key);if(val!==null&&val!==''&&Number.isFinite(Number(val))){sql+=' AND c.'+({minPrice:'price',maxPrice:'price',minYear:'year',maxYear:'year',minKm:'km',maxKm:'km'}[key])+op+'?';args.push(Number(val))}}const count=await env.DB.prepare('SELECT COUNT(*) AS n FROM ('+sql+')').bind(...args).first();const total=Number(count?.n||0);const sortMap={newest:'c.created_at DESC',price_asc:'c.price ASC, c.created_at DESC',price_desc:'c.price DESC, c.created_at DESC',year_desc:'c.year DESC, c.created_at DESC',year_asc:'c.year ASC, c.created_at DESC',km_asc:'c.km ASC, c.created_at DESC',km_desc:'c.km DESC, c.created_at DESC'};const sort=url.searchParams.get('sort')||'newest';sql+=' ORDER BY '+(dealer?'c.pinned DESC, ':'')+(Object.hasOwn(sortMap,sort)?sortMap[sort]:sortMap.newest)+', c.id DESC LIMIT ? OFFSET ?';args.push(limit+1,offset);
  const result=await env.DB.prepare(sql).bind(...args).all();const rows=result.results||[];const hasMore=rows.length>limit;return out({cars:(await attachPhotos(rows.slice(0,limit))).map(safeCar),hasMore,nextOffset:offset+Math.min(rows.length,limit),total});
 }
@@ -418,7 +418,7 @@ if(pinMatch&&method==='POST'){
  await env.DB.prepare('UPDATE as_cars SET pinned=? WHERE id=? AND user_id=?').bind(b.pinned?1:0,car.id,u.id).run();
  return out({ok:true,pinned:b.pinned});
 }
-if(p==='/api/cars/mine'&&method==='GET'){const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);const r=await env.DB.prepare("SELECT c.*,u.name AS seller FROM as_cars c JOIN as_users u ON u.id=c.user_id WHERE c.user_id=? AND c.status IN ('active','sold') ORDER BY c.created_at DESC").bind(u.id).all();return out({cars:(await attachPhotos(r.results||[])).map(safeCar)})}
+if(p==='/api/cars/mine'&&method==='GET'){const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);const r=await env.DB.prepare("SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin FROM as_cars c JOIN as_users u ON u.id=c.user_id WHERE c.user_id=? AND c.status IN ('active','sold') ORDER BY c.created_at DESC").bind(u.id).all();return out({cars:(await attachPhotos(r.results||[])).map(safeCar)})}
 if(p==='/api/cars/with-photos'&&method==='POST'){const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);return await publishWithPhotos(req,env,u,false)}
 if(p==='/api/cars'&&method==='POST'){
  const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);const b=await body(req);if(!b)return out({error:'Invalid request'},400);
