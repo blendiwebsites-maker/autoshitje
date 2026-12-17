@@ -1,0 +1,1 @@
+document.querySelectorAll('[data-calc]').forEach(f=>f.addEventListener('submit',e=>{e.preventDefault();let a=Number(f.elements.a.value),b=Number(f.elements.b.value),c=Number(f.elements.c?.value||0),k=f.dataset.calc;let n=k==='fuel'?a*b*c/100:k==='total'?a+b+c:a*100/b;f.querySelector('output').textContent=n.toFixed(2)+(k==='usage'?' l/100 km':' €')}));

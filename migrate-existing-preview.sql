@@ -1,0 +1,26 @@
+-- KUJDES: Vetëm pas backup-it dhe testimit mbi kopje D1. Asnjë DROP/DELETE/UPDATE mbi as_*.
+-- Kjo kopjon të dhënat e AutoShitje në tabelat e reja. Mos e përdor mbi GjejPun.
+-- Verifiko më parë që tabelat/kolonat ekzistuese të përputhen me versionin origjinal.
+INSERT OR IGNORE INTO asgp_users(id,email,name,type,city,salt,hash,created_at,bio,public_profile)
+SELECT u.id,lower(u.email),u.name,CASE WHEN u.role='autosallon' THEN 'company' ELSE 'person' END,
+coalesce(nullif(p.city,''),(SELECT nullif(c.city,'') FROM as_cars c WHERE c.user_id=u.id ORDER BY c.created_at DESC LIMIT 1),''),'as-v2:'||u.salt,u.password_hash,coalesce(CAST(strftime('%s',u.created_at) AS INTEGER)*1000,0),'',CASE WHEN u.role='autosallon' THEN 1 ELSE 0 END
+FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id;
+INSERT OR IGNORE INTO asgp_user_moderation(user_id,blocked_until,reason) SELECT user_id,8640000000000000,'Pezullim i ruajtur nga AutoShitje origjinale' FROM as_admin_suspensions;
+INSERT OR IGNORE INTO asgp_listings(id,kind,title,publisher,city,area,sector,description,price,phone,status,created_at,published_at,expires_at)
+SELECT c.id,'job',trim(c.brand||' '||c.model),u.name,c.city,'',CASE WHEN u.role='autosallon' THEN 'public' ELSE 'private' END,coalesce(nullif(c.description,''),trim(c.brand||' '||c.model)),CAST(c.price AS TEXT)||' €',c.phone,CASE WHEN c.status='active' THEN 'active' ELSE 'archived' END,coalesce(CAST(strftime('%s',c.created_at) AS INTEGER)*1000,0),coalesce(CAST(strftime('%s',c.created_at) AS INTEGER)*1000,0),253402300799000 FROM as_cars c JOIN as_users u ON u.id=c.user_id;
+INSERT OR IGNORE INTO asgp_ownership SELECT id,user_id FROM as_cars WHERE id IN (SELECT id FROM asgp_listings) AND user_id IN (SELECT id FROM asgp_users);
+INSERT OR IGNORE INTO asgp_listing_details SELECT id,json_object('group',CASE WHEN brand='Mercedes' THEN 'Mercedes-Benz' WHEN brand='Skoda' THEN 'Škoda' ELSE brand END,'year',year,'km',km,'education',coalesce(fuel,''),'experience',coalesce(gear,''),'schedule',coalesce(category,''),'contract',coalesce(customs,'')) FROM as_cars;
+INSERT OR IGNORE INTO asgp_photos(listing_id,slot,data) SELECT car_id,slot,'legacy:'||photo_key FROM (SELECT car_id,photo_key,row_number() OVER (PARTITION BY car_id ORDER BY position,created_at,id)-1 AS slot FROM as_car_photos WHERE photo_key IS NOT NULL AND photo_key<>'') WHERE slot BETWEEN 0 AND 9;
+INSERT OR IGNORE INTO asgp_photos SELECT id,0,'legacy:'||photo_key FROM as_cars WHERE photo_key IS NOT NULL AND photo_key<>'' AND NOT EXISTS(SELECT 1 FROM asgp_photos WHERE listing_id=as_cars.id AND slot BETWEEN 0 AND 9);
+INSERT OR IGNORE INTO asgp_listings(id,kind,title,publisher,city,area,description,phone,status,created_at,published_at,expires_at)
+SELECT u.id,'company',u.name,u.name,coalesce(nullif(p.city,''),a.city,''),coalesce(p.address,''),trim(u.name||CASE WHEN coalesce(p.hours,'')<>'' THEN char(10)||'Orari: '||p.hours ELSE '' END||CASE WHEN coalesce(p.instagram,'')<>'' THEN char(10)||'Instagram: '||p.instagram ELSE '' END||CASE WHEN coalesce(p.facebook,'')<>'' THEN char(10)||'Facebook: '||p.facebook ELSE '' END),coalesce(p.phone,''),'active',a.created_at,a.created_at,253402300799000 FROM as_users u JOIN asgp_users a ON a.id=u.id LEFT JOIN as_dealer_profiles p ON p.user_id=u.id WHERE u.role='autosallon';
+INSERT OR IGNORE INTO asgp_ownership SELECT id,id FROM asgp_listings WHERE kind='company' AND id IN (SELECT id FROM asgp_users);
+INSERT OR IGNORE INTO asgp_listing_details SELECT id,json_object('group','Autosallon') FROM asgp_listings WHERE kind='company';
+INSERT OR IGNORE INTO asgp_dealer_aliases SELECT id,id FROM asgp_listings WHERE kind='company';
+INSERT OR IGNORE INTO asgp_dealer_aliases SELECT p.slug,p.user_id FROM as_dealer_profiles p JOIN asgp_listings l ON l.id=p.user_id WHERE p.slug IS NOT NULL AND p.slug<>'' AND l.kind='company';
+INSERT OR IGNORE INTO asgp_photos SELECT user_id,99,'legacy:dealers/'||user_id||'/logo/'||substr(logo_url,length('/api/dealer/media/'||user_id||'/logo/')+1) FROM as_dealer_profiles WHERE logo_url LIKE '/api/dealer/media/'||user_id||'/logo/%' AND user_id IN (SELECT id FROM asgp_listings WHERE kind='company');
+INSERT OR IGNORE INTO asgp_photos SELECT user_id,0,'legacy:dealers/'||user_id||'/cover/'||substr(cover_url,length('/api/dealer/media/'||user_id||'/cover/')+1) FROM as_dealer_profiles WHERE cover_url LIKE '/api/dealer/media/'||user_id||'/cover/%' AND user_id IN (SELECT id FROM asgp_listings WHERE kind='company');
+-- Preserve active promotions as placement expiry only; no bank order or price created.
+UPDATE asgp_listings SET promoted=(SELECT CAST(strftime('%s',p.ends_at) AS INTEGER)*1000 FROM as_admin_promotions p WHERE p.target_id=asgp_listings.id AND p.enabled=1 AND p.starts_at<=CURRENT_TIMESTAMP AND p.ends_at>CURRENT_TIMESTAMP LIMIT 1) WHERE EXISTS(SELECT 1 FROM as_admin_promotions p WHERE p.target_id=asgp_listings.id AND p.enabled=1 AND p.starts_at<=CURRENT_TIMESTAMP AND p.ends_at>CURRENT_TIMESTAMP);
+-- Kontroll manual: krahaso numrat, mostrat e fotove dhe hyrjen e llogarive përpara deploy.
+SELECT 'legacy_users' AS item,count(*) AS n FROM as_users UNION ALL SELECT 'copied_users',count(*) FROM asgp_users UNION ALL SELECT 'legacy_cars',count(*) FROM as_cars UNION ALL SELECT 'copied_cars',count(*) FROM asgp_listings WHERE kind='job';

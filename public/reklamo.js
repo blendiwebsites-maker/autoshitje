@@ -1,0 +1,1 @@
+fetch('/api/site-config').then(r=>r.ok?r.json():null).then(c=>{if(!c)return;for(const a of document.querySelectorAll('[data-studio-price]')){const v=c[a.dataset.studioPrice];if(Number.isInteger(v))a.textContent=(v/100).toLocaleString('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2})+' €'}}).catch(()=>{});
