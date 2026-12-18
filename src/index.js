@@ -113,7 +113,7 @@ async function reportSchema(db){
 }
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'ocr-seo-review-2026-12-17'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'vip-seo-review-2026-12-18'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -143,7 +143,7 @@ if(detailPath){
  if(!env.DB)return seoUnavailable();
  try{let title,description,canonical,image='/social-preview.png';const key=detailPath[2];
  if(detailPath[1].toLowerCase()==='vetura'){
- const c=await env.DB.prepare("SELECT id,brand,model,year,price,city,photo_key FROM as_cars WHERE id=? AND status='active'").bind(key).first();if(!c)return seoMissing();canonical='/vetura/'+encodeURIComponent(c.id);title=c.brand+' '+c.model+' '+c.year+' — AutoShitje';description=c.brand+' '+c.model+', viti '+c.year+', '+c.price+' €, '+c.city+'. Shiko shpalljen në AutoShitje.';if(c.photo_key)image='/api/photos/'+encodeURIComponent(c.id);
+ const c=await env.DB.prepare("SELECT id,brand,model,year,price,city,photo_key FROM as_cars WHERE id=? AND status='active'").bind(key).first();if(!c)return seoMissing();canonical='/vetura/'+encodeURIComponent(c.id);const carLabel=[c.brand,c.model].filter(Boolean).join(' ').trim(),year=String(c.year??'').trim(),hasYear=year&&carLabel.split(/[^\p{L}\p{N}]+/u).includes(year);title=[carLabel,hasYear?'':year].filter(Boolean).join(' ')+' — AutoShitje';description=[carLabel,year&&!hasYear?'viti '+year:'',c.price+' €',c.city].filter(Boolean).join(', ')+'. Shiko shpalljen në AutoShitje.';if(c.photo_key)image='/api/photos/'+encodeURIComponent(c.id);
  }else{
  const d=await env.DB.prepare("SELECT u.id,u.name,p.city,p.slug FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id WHERE u.role='autosallon' AND (lower(p.slug)=lower(?) OR u.id=?) LIMIT 1").bind(key,key).first();if(!d)return seoMissing();canonical='/autosallon/'+encodeURIComponent(d.slug||d.id);title=d.name+' — AutoShitje';description='Shiko veturat e autosallonit '+d.name+', '+(d.city||'Kosovë')+', në AutoShitje.';
  }
