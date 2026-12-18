@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import {DatabaseSync} from 'node:sqlite';
+const read=p=>fs.readFileSync(new URL(p,import.meta.url),'utf8');
+const html=read('../public/index.html'),src=read('../src/index.js');
+const {default:worker}=await import('data:text/javascript;base64,'+Buffer.from(src).toString('base64'));
+const extract=name=>html.split('\n').find(s=>s.startsWith('function '+name+'('));
+const selectors=html.split('\n').find(s=>s.startsWith('const asSearchSelectors='));
+const controls=new Map();for(const name of ['home-search','home-fuel','home-max','home-seller','f-query','f-fuel','as-max-price','f-seller','as-sort','as-filter-brand','as-model-filter','f-city','f-customs','as-min-price'])controls.set('#'+name,{value:'old',innerHTML:''});
+for(const [k,v] of Object.entries({'home-search':'Golf','home-fuel':'Dizel','home-max':'10000','home-seller':'privat'}))controls.get('#'+k).value=v;
+let nav='',saved=false;
+const context={URLSearchParams,$:s=>controls.get(s),asSearchKey:'oldkey',asSearchPage:7,asSaveSearch:()=>{saved=true},navigate:p=>{nav=p}};
+vm.createContext(context);vm.runInContext([selectors,...['asApplyHomeSearch','asSearchParams','asHomeEmpty'].map(extract)].join('\n'),context);
+context.asApplyHomeSearch();assert.equal(nav,'veturat');assert.equal(context.asSearchPage,1);assert.equal(context.asSearchKey,null);assert.ok(saved);
+const params=new URLSearchParams(context.asSearchParams());for(const [k,v] of Object.entries({q:'Golf',fuel:'Dizel',maxPrice:'10000',seller:'privat',sort:'newest'}))assert.equal(params.get(k),v,k);
+for(const key of ['brand','model','city','customs','minPrice'])assert.equal(params.has(key),false,key);
+assert.ok(html.includes("$('#home-find')?.addEventListener('click',asApplyHomeSearch)"));
+assert.ok(!html.includes('id="f-reduced"'));
+for(const kind of ['cars','dealers']){assert.ok(context.asHomeEmpty('loading',kind,'NO').includes('Duke ngarkuar'));assert.ok(context.asHomeEmpty('error',kind,'NO').includes('Provo përsëri'));assert.ok(context.asHomeEmpty('ready',kind,'NO').includes('NO'))}
+console.log('PASS homepage search, stale filters reset, seller query, honest loading/empty/error UI');
+const db=new DatabaseSync(':memory:');
+db.exec(`CREATE TABLE as_users(id TEXT PRIMARY KEY,name TEXT,role TEXT,is_admin INTEGER);
+CREATE TABLE as_cars(id TEXT PRIMARY KEY,user_id TEXT,brand TEXT,model TEXT,year INTEGER,km INTEGER,price INTEGER,city TEXT,fuel TEXT,gear TEXT,category TEXT,customs TEXT,description TEXT,phone TEXT,photo_key TEXT,created_at TEXT,status TEXT,pinned INTEGER);
+CREATE TABLE as_car_photos(car_id TEXT,photo_key TEXT,position INTEGER,created_at TEXT);`);
+const users=[['private','User Private','privat',0],['dealer','Dealer','autosallon',0],['admin','Admin','autosallon',1]];
+for(const u of users)db.prepare('INSERT INTO as_users VALUES(?,?,?,?)').run(...u);
+const ids=users.map((_,i)=>'12345678-1234-1234-1234-'+String(i+1).padStart(12,'0'));
+for(let i=0;i<ids.length;i++)db.prepare('INSERT INTO as_cars VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(ids[i],users[i][0],'Volkswagen','Golf',2016,100000,[8500,9000,11000][i],'Gjilan','Dizel','Manual','','','','','',new Date(2020,0,i+1).toISOString(),'active',0);
+class Stmt{constructor(q,a=[]){this.q=q;this.a=a}bind(...a){return new Stmt(this.q,a)}first(){return db.prepare(this.q).get(...this.a)??null}all(){return {results:db.prepare(this.q).all(...this.a)}}}
+const env={DB:{prepare:q=>new Stmt(q)}};
+const lookup=async(query)=>{const r=await worker.fetch(new Request('https://autoshitje.com/api/cars?'+query),env);return {status:r.status,...await r.json()}};
+const priv=await lookup('seller=privat');assert.equal(priv.status,200);assert.equal(priv.total,2);assert.deepEqual(new Set(priv.cars.map(c=>c.id)),new Set([ids[0],ids[2]]));assert.ok(priv.cars.every(c=>c.seller==='Person privat'));
+const dealer=await lookup('seller=autosallon');assert.equal(dealer.total,1);assert.equal(dealer.cars[0].id,ids[1]);assert.equal(dealer.cars[0].seller,'Dealer');
+const combined=await lookup('seller=privat&maxPrice=10000&q=Golf&fuel=Dizel');assert.equal(combined.total,1);assert.equal(combined.cars[0].id,ids[0]);
+const all=await lookup('');assert.equal(all.total,3);assert.equal((await lookup('seller=garbage')).status,400);
+console.log('PASS server-side private/dealer criteria, admin classification, combined filters, invalid values');
