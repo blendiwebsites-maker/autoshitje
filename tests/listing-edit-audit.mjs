@@ -1,0 +1,58 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import vm from 'node:vm';
+const src=fs.readFileSync(new URL('../src/index.js',import.meta.url),'utf8');
+const html=fs.readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+const {default:worker}=await import('data:text/javascript;base64,'+Buffer.from(src).toString('base64'));
+const db=new DatabaseSync(':memory:');
+db.exec(`CREATE TABLE as_users(id TEXT PRIMARY KEY,name TEXT,email TEXT,role TEXT,is_admin INTEGER);
+CREATE TABLE as_sessions(token_hash TEXT,user_id TEXT,expires_at INTEGER);
+CREATE TABLE as_admin_suspensions(user_id TEXT);
+CREATE TABLE as_cars(id TEXT PRIMARY KEY,user_id TEXT,brand TEXT,model TEXT,year INTEGER,km INTEGER,price INTEGER,city TEXT,fuel TEXT,gear TEXT,category TEXT,customs TEXT,description TEXT,phone TEXT,photo_key TEXT NOT NULL DEFAULT '',created_at TEXT,status TEXT,pinned INTEGER);
+CREATE TABLE as_car_photos(id TEXT PRIMARY KEY,car_id TEXT,photo_key TEXT,position INTEGER,created_at TEXT DEFAULT CURRENT_TIMESTAMP);`);
+for(const name of ['owner','other']){
+ db.prepare('INSERT INTO as_users VALUES(?,?,?,?,?)').run(name,name,name+'@example.test','privat',0);
+ db.prepare('INSERT INTO as_sessions VALUES(?,?,?)').run(createHash('sha256').update(name).digest('hex'),name,Date.now()+100000);
+}
+const cid='12345678-1234-1234-1234-123456789001',legacy='12345678-1234-1234-1234-123456789002';
+for(const [id,key,status] of [[cid,'p1','active'],[legacy,'legacy','sold']])db.prepare("INSERT INTO as_cars(id,user_id,brand,model,year,km,price,city,fuel,gear,category,customs,description,phone,photo_key,created_at,status,pinned) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id,'owner','Volkswagen','Golf',2016,100000,8500,'Gjilan','Dizel','Manual','','','','044123456',key,'2026',status,0);
+for(let i=1;i<=3;i++)db.prepare('INSERT INTO as_car_photos(id,car_id,photo_key,position) VALUES(?,?,?,?)').run('row'+i,cid,'p'+i,i-1);
+class Stmt{constructor(q,a=[]){this.q=q;this.a=a}bind(...a){return new Stmt(this.q,a)}first(){return db.prepare(this.q).get(...this.a)??null}all(){return {results:db.prepare(this.q).all(...this.a)}}run(){return {meta:{changes:db.prepare(this.q).run(...this.a).changes}}}}
+let failPut=false,failBatch=false;const stored=new Map([['p1','image1'],['p2','image2'],['p3','image3'],['legacy','old']]);
+const env={DB:{prepare:q=>new Stmt(q),batch:async statements=>{db.exec('BEGIN');try{const result=statements.map(s=>s.run());if(failBatch)throw Error('mock DB failure');db.exec('COMMIT');return result}catch(e){db.exec('ROLLBACK');throw e}}},PHOTOS:{put:async(key,bytes)=>{if(failPut)throw Error('mock R2 failure');stored.set(key,bytes)},delete:async key=>stored.delete(key),get:async key=>stored.has(key)?{body:stored.get(key),httpMetadata:{contentType:'image/jpeg'}}:null}};
+const validFile=()=>{const bytes=new Uint8Array(128);bytes.set([255,216,255]);return new Blob([bytes],{type:'image/jpeg'})};
+const request=async(id,body,files=[],user='owner')=>{const fd=new FormData();fd.append('data',JSON.stringify(body));for(const f of files)fd.append('photos',f,'test.jpg');return worker.fetch(new Request('https://autoshitje.com/api/cars/'+id+'/edit',{method:'POST',headers:{origin:'https://autoshitje.com',...(user?{cookie:'as_session='+user}:{})},body:fd}),env)};
+const price=id=>db.prepare('SELECT price FROM as_cars WHERE id=?').get(id).price;
+const keys=id=>db.prepare('SELECT photo_key FROM as_car_photos WHERE car_id=? ORDER BY position').all(id).map(x=>x.photo_key);
+let data={price:9000,main_photo_key:'p2',expected_photos:['p1','p2','p3']};
+assert.equal((await request(cid,data,[],'other')).status,404);
+assert.equal((await request(cid,data,[],null)).status,401);
+assert.equal((await request(cid,{...data,expected_photos:['p1']})).status,409);
+assert.equal((await request(cid,{...data,main_photo_key:'not-owned'})).status,400);
+assert.equal((await request(cid,data,[new Blob([new Uint8Array(128)],{type:'image/jpeg'})])).status,415);
+assert.equal((await request(cid,data,Array.from({length:8},validFile))).status,400);
+assert.equal(price(cid),8500);assert.deepEqual(keys(cid),['p1','p2','p3']);assert.equal(stored.size,4);
+const logError=console.error;console.error=(...args)=>{if(!String(args[1]?.message||"").startsWith("mock "))logError(...args)};
+failPut=true;assert.equal((await request(cid,data,[validFile()])).status,500);failPut=false;assert.equal(price(cid),8500);
+failBatch=true;assert.equal((await request(cid,data,[validFile()])).status,500);failBatch=false;assert.equal(price(cid),8500);assert.deepEqual(keys(cid),['p1','p2','p3']);assert.equal(stored.size,4);console.error=logError;
+let res=await request(cid,data,[validFile()]);assert.equal(res.status,200);let result=await res.json();assert.equal(price(cid),9000);assert.deepEqual(result.photos.slice(0,3),['p2','p1','p3']);assert.equal(result.photos.length,4);assert.deepEqual(keys(cid),result.photos);
+const photoKey=result.photos[3];
+res=await request(cid,{price:8900,main_photo_key:'p3',expected_photos:result.photos});assert.equal(res.status,200);assert.deepEqual(keys(cid),['p3','p2','p1',photoKey]);assert.equal(db.prepare('SELECT photo_key FROM as_cars WHERE id=?').get(cid).photo_key,'p3');
+res=await worker.fetch(new Request('https://autoshitje.com/api/photos/'+cid+'?v=p2'),env);assert.equal(res.status,200);assert.equal(await res.text(),'image2');
+res=await worker.fetch(new Request('https://autoshitje.com/api/photos/'+cid+'?v=legacy'),env);assert.equal(res.status,404);
+res=await request(legacy,{price:9500,main_photo_key:'legacy',expected_photos:['legacy']},[validFile()]);assert.equal(res.status,200);assert.equal(keys(legacy)[0],'legacy');assert.equal(keys(legacy).length,2);
+console.log('PASS owner/guest access, stale selection, malformed/too many files, failure rollback, atomic save, repeated reordering, stable photos, legacy sold listing');
+const extract=name=>html.split('\n').find(x=>x.startsWith('function '+name+'('));
+const photo=vm.runInNewContext(extract('photo')+'\nphoto',{FALLBACK:'fallback'});
+assert.equal(photo({id:cid,photos:['p3','p2']},1),'/api/photos/'+cid+'/1?v=p2');
+assert.equal(photo({id:cid,photos:[],photo_key:'old'}),'/api/photos/'+cid+'?v=old');
+assert.equal(photo({id:cid}), 'fallback');
+const ui=html.slice(html.indexOf('async function quickEditCar('),html.indexOf('async function togglePinnedCar('));
+assert.ok(ui.includes('data.main_photo_key=selected'));assert.ok(ui.includes('data.expected_photos=photos'));assert.ok(ui.includes('body:payload'));assert.ok(!ui.includes('/main-photo'));assert.ok(!ui.includes("+'/photo'"));assert.ok(ui.indexOf('files.some')<ui.indexOf('await api('));
+console.log('PASS edit UI stages main photo, validates files before writing, submits one request, stable photo URLs');
+
+const direct=html.slice(html.indexOf('async function openDirectShowroom('),html.indexOf('function contactNumber('));
+let resolver;const context={location:{pathname:'/autosallon/auto-test'},dealers:[],asViewSequence:0,api:()=>new Promise(resolve=>resolver=resolve),document:{getElementById:()=>({})},openDealer:()=>{throw Error('Stale navigation')},navigate:()=>{context.asViewSequence++},console,decodeURIComponent,esc:s=>s};
+vm.createContext(context);vm.runInContext(direct,context);const waiting=context.openDirectShowroom();context.navigate('ballina');resolver({dealer:{id:'dealer'}});assert.equal(await waiting,false);console.log('PASS stale direct showroom navigation ignored');
