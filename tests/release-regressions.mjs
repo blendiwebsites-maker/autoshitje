@@ -35,7 +35,7 @@ insert.run(car,'owner','Volkswagen','Golf 2013',2013,9700,'Gjilan','photo1','act
 insert.run(second,'owner','BMW','320d',2019,27999,'Prizren','photo2','active');
 const fetchReq=async(path,token,data,origin='https://autoshitje.com')=>worker.fetch(new Request('https://autoshitje.com'+path,{method:data===undefined?'GET':'POST',headers:{origin,...(token?{cookie:'as_session='+token}:{}),...(data!==undefined?{'content-type':'application/json'}:{})},...(data!==undefined?{body:JSON.stringify(data)}:{})}),env);
 for(const [key,want] of [[car,'Volkswagen Golf 2013 — AutoShitje'],[second,'BMW 320d 2019 — AutoShitje']]){
- const r=await fetchReq('/vetura/'+key);assert.equal(r.status,200);let body=await r.text();assert.ok(body.includes('<title>'+want+'</title>'));assert.ok(body.includes('property="og:title" content="'+want+'"'));assert.ok(body.includes('rel="canonical" href="https://autoshitje.com/vetura/'+key+'"'));
+ const old=await fetchReq('/vetura/'+key);assert.equal(old.status,301);const path=new URL(old.headers.get('location')).pathname;assert.match(path,/^\/vetura\/[a-z0-9-]+-\d{4,}$/);const r=await fetchReq(path);assert.equal(r.status,200);let body=await r.text();assert.ok(body.includes('<title>'+want+'</title>'));assert.ok(body.includes('property="og:title" content="'+want+'"'));assert.ok(body.includes('rel="canonical" href="https://autoshitje.com'+path+'"'));
 }
 assert.equal((await fetchReq('/vetura/00000000-0000-0000-0000-000000000000')).status,404);
 console.log('PASS duplicated year, normal year, OG/canonical, 404');
