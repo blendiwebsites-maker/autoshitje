@@ -29,12 +29,13 @@ assert.ok(cars[0].startsWith('/vetura/volkswagen-golf-7-2018-'));assert.ok(cars[
 assert.match(cars[2],/^\/vetura\/skoda-octavia-2018-\d+$/);
 for(let i=0;i<cars.length;i++){
  const old=await req('/vetura/'+uuid(i+1));assert.equal(old.status,301);assert.equal(old.headers.get('location'),'https://autoshitje.com'+cars[i]);
- const page=await req(cars[i]);assert.equal(page.status,200);assert.ok((await page.text()).includes('rel="canonical" href="https://autoshitje.com'+cars[i]+'"'));
+ const page=await req(cars[i]);assert.equal(page.status,200);const initial=await page.text();assert.ok(initial.includes('rel="canonical" href="https://autoshitje.com'+cars[i]+'"'));assert.ok(initial.includes('id="vetura" class="view active"'));assert.ok(!initial.includes('id="ballina" class="view active"'));assert.ok(initial.includes('Duke ngarkuar veturën…'));
  for(const key of [uuid(i+1),cars[i].split('/').pop()]){
   const response=await req('/api/cars/'+key);assert.equal(response.status,200);
   const car=(await response.json()).car;assert.equal(car.id,uuid(i+1));assert.equal(car.public_path,cars[i]);
  }
 }
+const home=await (await req('/')).text();assert.ok(home.includes('id="ballina" class="view active"'));assert.ok(home.includes('id="vetura" class="view"'));
 const all=await (await req('/api/cars?limit=50')).json();assert.equal(all.cars.length,3);for(const car of all.cars)assert.ok(cars.includes(car.public_path));
 sql.prepare("UPDATE as_cars SET model='Golf 7 Facelift' WHERE id=?").run(uuid(1));
 assert.equal((await req('/vetura/'+uuid(1))).headers.get('location'),'https://autoshitje.com'+cars[0]);

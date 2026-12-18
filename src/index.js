@@ -221,7 +221,7 @@ async function dealerVerificationSchema(db){
 const dealerVerifiedSQL="CASE WHEN u.role='autosallon' AND COALESCE(u.is_admin,0)=0 AND EXISTS(SELECT 1 FROM as_dealer_verifications v WHERE v.user_id=u.id) AND NOT EXISTS(SELECT 1 FROM as_admin_suspensions x WHERE x.user_id=u.id) THEN 1 ELSE 0 END";
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'seo-friendly-car-urls-2026-12-19'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'direct-car-detail-2026-12-19'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -255,7 +255,10 @@ if(detailPath){
  }else{
  const d=await env.DB.prepare("SELECT u.id,u.name,p.city,p.slug FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id WHERE u.role='autosallon' AND COALESCE(u.is_admin,0)=0 AND (lower(p.slug)=lower(?) OR u.id=?) LIMIT 1").bind(key,key).first();if(!d)return seoMissing();canonical='/autosallon/'+encodeURIComponent(d.slug||d.id);title=d.name+' — AutoShitje';description='Shiko veturat e autosallonit '+d.name+', '+(d.city||'Kosovë')+', në AutoShitje.';
  }
- const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!page.ok)return page;return new Response(seoHTML(await page.text(),title,description,canonical,image),{headers:seoHeaders});
+ const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!page.ok)return page;let html=seoHTML(await page.text(),title,description,canonical,image);
+ // Serve the correct initial view for a shared vehicle URL before JS or other API requests run.
+ if(detailPath[1].toLowerCase()==='vetura')html=html.replace('id="ballina" class="view active"','id="ballina" class="view"').replace('id="vetura" class="view"','id="vetura" class="view active"');
+ return new Response(html,{headers:seoHeaders});
  }catch(e){console.error('detail SEO',e);return seoUnavailable()}
 }
 if(p==='/'||p==='/veturat'||p==='/autosallonet'){

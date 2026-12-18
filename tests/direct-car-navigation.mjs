@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const html=fs.readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+const source=html.split('\n');
+const src=['asCarPath','asCarRouteKey','asListingSeoTitle','asRenderSimilarCars','openCar','asLoadInitialAccount','asBootPage'].map(n=>source.find(s=>s.startsWith('function '+n+'(')||s.startsWith('async function '+n+'('))).join('\n');
+assert.ok(!src.includes('undefined'));
+let active='ballina',events=[],pending=[];
+const nodes=new Map();
+const el=id=>{if(!nodes.has(id))nodes.set(id,{innerHTML:'',style:{},classList:{contains:x=>x==='active'&&active===id.slice(1)},insertAdjacentHTML(where,markup){this.innerHTML+=markup;nodes.set('#as-similar-cars',{})}});return nodes.get(id)};
+const path='/vetura/volkswagen-golf-7-2018-1020';
+const location={origin:'https://autoshitje.com',pathname:path,search:''};
+const c={id:'internal',public_path:path,brand:'Volkswagen',model:'Golf 7',year:2018,price:12000,km:100000,city:'Gjilan',fuel:'Dizel',photos:[],status:'active'};
+const ctx={$,location,history:{replaceState(_state,_title,p){location.pathname=p},pushState(_state,_title,p){location.pathname=p}},document:{title:'',querySelector:$,getElementById:id=>el('#'+id)},asViewSequence:0,asOpenedCar:null,cars:[],mine:[],currentUser:null,asAuthReady:false,esc:x=>String(x??''),photo:()=>'/logo.svg',FALLBACK:'/logo.svg',asDealerVerified:()=>'',asDescriptionHTML:()=>'',money:x=>x+' €',contactNumber:()=>'',all:()=>[],bindCards(){},card:row=>'<article>'+row.model+'</article>',toast(){},window:{},openPhotoZoom(){},navigate(page){active=page;ctx.asViewSequence++;events.push('view:'+page);},api(p){events.push(p);if(p.startsWith('/api/cars/'))return new Promise((resolve,reject)=>pending.push({resolve,reject}));return Promise.resolve({user:null})},accountUI(){events.push('account-ui')},async asRefreshFavorites(){events.push('favorites')},async loadCars(){events.push('list');ctx.cars=[c,{...c,id:'similar',model:'Golf 6'}];ctx.asRenderSimilarCars()},async loadDealers(){events.push('dealers')},async loadMine(){events.push('mine')},renderPanel(){events.push('panel')}};
+function $(id){if(id==='#as-similar-cars')return nodes.get(id)||null;return el(id)}
+vm.createContext(ctx);vm.runInContext(src,ctx);
+const boot=ctx.asBootPage();
+assert.equal(active,'vetura');
+assert.deepEqual(events,['view:vetura','/api/cars/volkswagen-golf-7-2018-1020']);
+assert.ok(el('#car-content').innerHTML.includes('Duke ngarkuar'));
+pending.shift().resolve({car:c});await boot;
+assert.ok(el('#car-content').innerHTML.includes('Volkswagen Golf 7'));
+assert.ok(el('#car-content').innerHTML.includes('Shpallje të ngjashme'));
+assert.ok(events.includes('list')&&events.includes('favorites')&&events.includes('dealers'));
+assert.equal(active,'vetura');assert.equal(location.pathname,path);
+// A slow request must not replace the page the user has navigated to.
+const stale=ctx.openCar('other');ctx.navigate('veturat');pending.shift().resolve({car:c});await stale;
+assert.equal(active,'veturat');
+const failed=ctx.openCar('missing');pending.shift().reject(Error('Rrjeti nuk punon'));await failed;
+assert.equal(active,'vetura');assert.ok(el('#car-content').innerHTML.includes('Vetura nuk u ngarkua'));
+assert.equal(typeof el('#as-retry-car').onclick,'function');
+console.log('PASS direct vehicle route first, background requests after details, related cars after load, stale navigation and retry');
