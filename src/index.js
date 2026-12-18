@@ -113,7 +113,7 @@ async function reportSchema(db){
 }
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'account-search-audit-2026-12-18'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'listing-edit-audit-2026-12-18'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -491,7 +491,9 @@ if(ownStatus&&method==='POST'){
 const ownEdit=p.match(/^\/api\/cars\/([0-9a-f-]{36})\/edit$/);
 if(ownEdit&&method==='POST'){
  const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);
- const b=await body(req);if(!b||typeof b!=='object'||Array.isArray(b))return out({error:'Kërkesë e pavlefshme.'},400);
+ const multipart=/^multipart\/form-data;/i.test(req.headers.get('content-type')||'');let b,files=[];
+ if(multipart){if(Number(req.headers.get('content-length')||0)>16*1024*1024)return out({error:'Ngarkimi është tepër i madh.'},413);try{const form=await req.formData();b=JSON.parse(String(form.get('data')||''));files=form.getAll('photos')}catch{return out({error:'Të dhëna të pavlefshme.'},400)}}else b=await body(req);
+ if(!b||typeof b!=='object'||Array.isArray(b))return out({error:'Kërkesë e pavlefshme.'},400);
  const fields=[],values=[];
  if(Object.prototype.hasOwnProperty.call(b,'price')){const price=Number(b.price);if(!Number.isFinite(price)||price<=0||price>10000000)return out({error:'Çmimi nuk është valid.'},400);fields.push('price=?');values.push(price)}
  for(const [key,max] of [['description',2500],['phone',35],['brand',70],['model',70],['city',70],['fuel',40],['gear',40],['category',35],['customs',45]])if(Object.prototype.hasOwnProperty.call(b,key)){const value=str(b[key],max);if(['brand','model','city'].includes(key)&&!value)return out({error:'Plotëso markën, modelin dhe qytetin.'},400);if(key==='phone'&&(value.replace(/\D/g,'').length<8||value.replace(/\D/g,'').length>15))return out({error:'Numri i telefonit nuk është valid.'},400);fields.push(key+'=?');values.push(value)}
@@ -499,6 +501,27 @@ if(ownEdit&&method==='POST'){
  if(Object.prototype.hasOwnProperty.call(b,'customs')&&!['','Me doganë të paguar','Pa doganë','Me regjistrim RKS'].includes(b.customs))return out({error:'Statusi i doganës nuk është valid.'},400);
  if(Object.prototype.hasOwnProperty.call(b,'category')&&!['','SUV','Sedan','Hatchback','Coupe','Karavan','Pickup','Minivan','Cabrio','Tjetër'].includes(b.category))return out({error:'Kategoria nuk është valide.'},400);
  if(!fields.length)return out({error:'Nuk ka ndryshime.'},400);
+ if(multipart){
+  const cid=ownEdit[1],car=await env.DB.prepare("SELECT id,photo_key FROM as_cars WHERE id=? AND user_id=? AND status IN ('active','sold')").bind(cid,u.id).first();
+  if(!car)return out({error:'Shpallja nuk u gjet.'},404);
+  const rows=(await env.DB.prepare('SELECT photo_key FROM as_car_photos WHERE car_id=? ORDER BY position ASC,created_at ASC').bind(cid).all()).results||[];
+  const existing=rows.length?rows.map(x=>x.photo_key):car.photo_key?[car.photo_key]:[];
+  if(!Array.isArray(b.expected_photos)||JSON.stringify(b.expected_photos)!==JSON.stringify(existing))return out({error:'Fotografitë kanë ndryshuar. Mbylle dhe hape sërish editimin.'},409);
+  if(files.length+existing.length>10||files.some(f=>typeof f==='string'||!['image/jpeg','image/png','image/webp'].includes(f.type)||f.size<100||f.size>4*1024*1024)||files.reduce((n,f)=>n+f.size,0)>12*1024*1024)return out({error:'Maksimumi 10 fotografi gjithsej; JPG, PNG ose WebP deri 4 MB për foto dhe 12 MB për ngarkim.'},400);
+  const selected=b.main_photo_key;
+  if((existing.length&&!existing.includes(selected))||(!existing.length&&selected!=null&&selected!==''))return out({error:'Zgjedh një fotografi kryesore të vlefshme.'},400);
+  if(files.length&&!env.PHOTOS)return out({error:'Ruajtja e fotografive nuk është lidhur.'},503);
+  const validated=[];
+  for(const f of files){const bytes=new Uint8Array(await f.arrayBuffer());const valid=f.type==='image/jpeg'?bytes[0]===255&&bytes[1]===216&&bytes[2]===255:f.type==='image/png'?bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71:bytes[0]===82&&bytes[1]===73&&bytes[2]===70&&bytes[3]===70&&bytes[8]===87&&bytes[9]===69&&bytes[10]===66&&bytes[11]===80;if(!valid)return out({error:'Një fotografi ka format të pavlefshëm.'},415);validated.push({bytes,type:f.type})}
+  const stored=[];
+  try{
+   for(const f of validated){const key=`cars/${cid}/${id()}`;await env.PHOTOS.put(key,f.bytes,{httpMetadata:{contentType:f.type}});stored.push(key)}
+   const ordered=[...(selected?[selected,...existing.filter(k=>k!==selected)]:existing),...stored];
+   const stmts=[env.DB.prepare('UPDATE as_cars SET '+fields.join(',')+",photo_key=? WHERE id=? AND user_id=? AND status IN ('active','sold')").bind(...values,ordered[0]||car.photo_key||'',cid,u.id)];
+   for(let i=0;i<ordered.length;i++){const key=ordered[i];if(rows.some(r=>r.photo_key===key))stmts.push(env.DB.prepare('UPDATE as_car_photos SET position=? WHERE car_id=? AND photo_key=?').bind(i,cid,key));else stmts.push(env.DB.prepare('INSERT INTO as_car_photos (id,car_id,photo_key,position) VALUES (?,?,?,?)').bind(id(),cid,key,i))}
+   await env.DB.batch(stmts);return out({ok:true,photos:ordered});
+  }catch(e){for(const key of stored)await env.PHOTOS.delete(key).catch(()=>{});throw e}
+ }
  const result=await env.DB.prepare('UPDATE as_cars SET '+fields.join(',')+" WHERE id=? AND user_id=? AND status IN ('active','sold')").bind(...values,ownEdit[1],u.id).run();
  return result.meta?.changes?out({ok:true}):out({error:'Shpallja nuk u gjet.'},404);
 }
@@ -510,8 +533,9 @@ if(mainPhoto&&method==='POST'){
  const own=await env.DB.prepare("SELECT id FROM as_cars WHERE id=? AND user_id=? AND status='active'").bind(mainPhoto[1],u.id).first();if(!own)return out({error:'Shpallja nuk u gjet.'},404);
  const pics=await env.DB.prepare('SELECT photo_key FROM as_car_photos WHERE car_id=? ORDER BY position ASC,created_at ASC').bind(mainPhoto[1]).all();const keys=(pics.results||[]).map(x=>x.photo_key);if(!keys[position])return out({error:'Fotografia nuk u gjet.'},404);
  // Reorder positions so the selected photo becomes first, including the image used by cards.
- const updates=keys.map((key,i)=>env.DB.prepare('UPDATE as_car_photos SET position=? WHERE car_id=? AND photo_key=?').bind(i===position?-1:i+1,mainPhoto[1],key));
- await env.DB.batch(updates);await env.DB.prepare('UPDATE as_cars SET photo_key=? WHERE id=?').bind(keys[position],mainPhoto[1]).run();return out({ok:true});
+ const ordered=[keys[position],...keys.filter((_,i)=>i!==position)];
+ const updates=ordered.map((key,i)=>env.DB.prepare('UPDATE as_car_photos SET position=? WHERE car_id=? AND photo_key=?').bind(i,mainPhoto[1],key));
+ await env.DB.batch([...updates,env.DB.prepare('UPDATE as_cars SET photo_key=? WHERE id=?').bind(keys[position],mainPhoto[1])]);return out({ok:true,photos:ordered});
 }
 const pm=p.match(/^\/api\/cars\/([0-9a-f-]{36})\/photo$/);
 if(pm&&method==='POST'){
@@ -527,7 +551,7 @@ if(pm&&method==='POST'){
 }
 const photo=p.match(/^\/api\/photos\/([0-9a-f-]{36})(?:\/([0-9]))?$/);if(photo&&method==='GET'){
  if(!env.PHOTOS)return out({error:'Photos unavailable'},503);const car=await env.DB.prepare("SELECT id,photo_key FROM as_cars WHERE id=? AND status IN ('active','sold')").bind(photo[1]).first();if(!car)return out({error:'Photo missing'},404);
- const index=Number(photo[2]||0);const pic=await env.DB.prepare('SELECT photo_key FROM as_car_photos WHERE car_id=? ORDER BY position ASC,created_at ASC LIMIT 1 OFFSET ?').bind(photo[1],index).first();const key=pic?.photo_key||(index===0?car.photo_key:null);if(!key)return out({error:'Photo missing'},404);const obj=await env.PHOTOS.get(key);if(!obj)return out({error:'Photo missing'},404);return new Response(obj.body,{headers:{'content-type':obj.httpMetadata?.contentType||'image/jpeg','cache-control':'public, max-age=60, must-revalidate','x-content-type-options':'nosniff','referrer-policy':'strict-origin-when-cross-origin'}})
+ const index=Number(photo[2]||0),version=url.searchParams.get('v');let key;if(version){const pic=await env.DB.prepare('SELECT photo_key FROM as_car_photos WHERE car_id=? AND photo_key=? LIMIT 1').bind(photo[1],version).first();key=pic?.photo_key||(car.photo_key===version?version:null)}else{const pic=await env.DB.prepare('SELECT photo_key FROM as_car_photos WHERE car_id=? ORDER BY position ASC,created_at ASC LIMIT 1 OFFSET ?').bind(photo[1],index).first();key=pic?.photo_key||(index===0?car.photo_key:null);}if(!key)return out({error:'Photo missing'},404);const obj=await env.PHOTOS.get(key);if(!obj)return out({error:'Photo missing'},404);return new Response(obj.body,{headers:{'content-type':obj.httpMetadata?.contentType||'image/jpeg','cache-control':'public, max-age=60, must-revalidate','x-content-type-options':'nosniff','referrer-policy':'strict-origin-when-cross-origin'}})
 }
 return out({error:'Endpoint not found'},404);
 }catch(e){console.error('AutoShitje API error:',e);return out({error:'Server error. Kontrollo log-et.'},500)}
