@@ -39,6 +39,11 @@ for(const [key,want] of [[car,'Volkswagen Golf 2013 — AutoShitje'],[second,'BM
 }
 assert.equal((await fetchReq('/vetura/00000000-0000-0000-0000-000000000000')).status,404);
 console.log('PASS duplicated year, normal year, OG/canonical, 404');
+const clientSeo=vm.runInNewContext(html.split('\n').find(l=>l.startsWith('function asListingSeoTitle('))+'\nasListingSeoTitle');
+assert.equal(clientSeo({brand:'Volkswagen',model:'Golf 2013',year:2013}),'Volkswagen Golf 2013 — AutoShitje');
+assert.equal(clientSeo({brand:'BMW',model:'320d',year:2019}),'BMW 320d 2019 — AutoShitje');
+assert.ok(html.includes('document.title=asListingSeoTitle(c);'));
+console.log('PASS browser-side listing title');
 const valid={carId:car,reason:'incorrect',details:'Test vetëm lokal'};
 assert.equal((await fetchReq('/api/reports',null,valid)).status,401);
 assert.equal((await fetchReq('/api/reports','reporter',valid,'https://example.test')).status,403);
