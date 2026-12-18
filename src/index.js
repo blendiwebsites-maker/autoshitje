@@ -24,7 +24,7 @@ async function user(req,db){const token=cookie(req).as_session;if(!token)return 
 const sessionCookie=(token,max=604800)=>`as_session=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${max}`;
 async function body(req){if(Number(req.headers.get('content-length')||0)>150000)return null;try{return await req.json()}catch{return null}}
 function sameOrigin(req){try{return new URL(req.headers.get('origin')).origin===new URL(req.url).origin}catch{return false}}
-const safeCar=r=>({id:r.id,brand:r.brand,model:r.model,year:r.year,km:r.km,price:r.price,city:r.city,fuel:r.fuel,gear:r.gear,description:r.description,phone:r.phone,photo_key:r.photo_key,photos:r.photos||[],created_at:r.created_at,seller:r.seller_role==='autosallon'&&!Number(r.seller_is_admin)?r.seller:'Person privat',seller_id:r.user_id,category:r.category||"",customs:r.customs||"",status:r.status||"active",pinned:Number(r.pinned||0)===1});
+const safeCar=r=>({id:r.id,brand:r.brand,model:r.model,year:r.year,km:r.km,price:r.price,city:r.city,fuel:r.fuel,gear:r.gear,description:r.description,phone:r.phone,photo_key:r.photo_key,photos:r.photos||[],created_at:r.created_at,seller:r.seller_role==='autosallon'&&!Number(r.seller_is_admin)?r.seller:'Person privat',seller_id:r.user_id,dealer_verified:r.seller_role==='autosallon'&&!Number(r.seller_is_admin)&&Number(r.dealer_verified)===1,category:r.category||"",customs:r.customs||"",status:r.status||"active",pinned:Number(r.pinned||0)===1});
 // Email authentication. New registrations are staged outside public user tables.
 const MAIL_SCHEMA=[
  'CREATE TABLE IF NOT EXISTS as_pending_registration (email TEXT PRIMARY KEY,id TEXT UNIQUE NOT NULL,name TEXT NOT NULL,role TEXT NOT NULL,password_hash TEXT NOT NULL,salt TEXT NOT NULL,token_hash TEXT UNIQUE NOT NULL,expires_at INTEGER NOT NULL)',
@@ -111,9 +111,13 @@ const seoUnavailable=()=>new Response('Përkohësisht nuk mund të ngarkohet faq
 async function reportSchema(db){
  await db.prepare("CREATE TABLE IF NOT EXISTS as_listing_reports (id TEXT PRIMARY KEY,car_id TEXT NOT NULL,reporter_id TEXT NOT NULL,reason TEXT NOT NULL,details TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending',created_at INTEGER NOT NULL,resolved_at INTEGER,resolved_by TEXT,UNIQUE(car_id,reporter_id))").run();
 }
+async function dealerVerificationSchema(db){
+ await db.prepare('CREATE TABLE IF NOT EXISTS as_dealer_verifications (user_id TEXT PRIMARY KEY, verified_at INTEGER NOT NULL, verified_by TEXT NOT NULL)').run();
+}
+const dealerVerifiedSQL="CASE WHEN u.role='autosallon' AND COALESCE(u.is_admin,0)=0 AND EXISTS(SELECT 1 FROM as_dealer_verifications v WHERE v.user_id=u.id) AND NOT EXISTS(SELECT 1 FROM as_admin_suspensions x WHERE x.user_id=u.id) THEN 1 ELSE 0 END";
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'listing-edit-audit-2026-12-18'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'dealer-verification-2026-12-18'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -244,6 +248,8 @@ if(p.startsWith('/api/admin/')){
   operations.push(env.DB.prepare('DELETE FROM as_deletion_requests WHERE user_id=?').bind(id));
   operations.push(env.DB.prepare('DELETE FROM as_admin_suspensions WHERE user_id=?').bind(id));
   operations.push(env.DB.prepare('DELETE FROM as_dealer_order WHERE user_id=?').bind(id));
+  await dealerVerificationSchema(env.DB);
+  operations.push(env.DB.prepare('DELETE FROM as_dealer_verifications WHERE user_id=?').bind(id));
   operations.push(env.DB.prepare('DELETE FROM as_dealer_profiles WHERE user_id=?').bind(id));
   operations.push(env.DB.prepare('DELETE FROM as_cars WHERE user_id=?').bind(id));
   operations.push(env.DB.prepare('DELETE FROM as_users WHERE id=? AND is_admin=0').bind(id));
@@ -309,12 +315,27 @@ if(p==='/api/admin/dealers/order'&&method==='POST'){
 }
 if(p==='/api/admin/dealers'&&method==='GET'){
  const u=await user(req,env.DB);if(!u||u.is_admin!==1)return out({error:'Vetëm administratori.'},403);
- const r=await env.DB.prepare("SELECT u.id,u.name,COALESCE(p.featured,0) featured,ord.position FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id LEFT JOIN as_dealer_order ord ON ord.user_id=u.id WHERE u.role='autosallon' ORDER BY CASE WHEN ord.position IS NULL THEN 1 ELSE 0 END,ord.position,u.name").all();return out({dealers:r.results||[]});
+ await dealerVerificationSchema(env.DB);
+ const r=await env.DB.prepare("SELECT u.id,u.name,COALESCE(p.featured,0) featured,ord.position,u.is_admin,CASE WHEN v.user_id IS NULL THEN 0 ELSE 1 END AS dealer_verified,v.verified_at,CASE WHEN x.user_id IS NULL THEN 0 ELSE 1 END AS suspended FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id LEFT JOIN as_dealer_order ord ON ord.user_id=u.id LEFT JOIN as_dealer_verifications v ON v.user_id=u.id LEFT JOIN as_admin_suspensions x ON x.user_id=u.id WHERE u.role='autosallon' ORDER BY CASE WHEN ord.position IS NULL THEN 1 ELSE 0 END,ord.position,u.name").all();return out({dealers:r.results||[]});
+}
+const verifyDealer=p.match(/^\/api\/admin\/dealers\/([0-9a-f-]{36})\/verification$/);
+if(verifyDealer&&method==='POST'){
+ const b=await body(req),uid=verifyDealer[1];
+ if(typeof b?.verified!=='boolean')return out({error:'Status i pavlefshëm verifikimi.'},400);
+ const d=await env.DB.prepare("SELECT u.id,CASE WHEN x.user_id IS NULL THEN 0 ELSE 1 END AS suspended FROM as_users u LEFT JOIN as_admin_suspensions x ON x.user_id=u.id WHERE u.id=? AND u.role='autosallon' AND COALESCE(u.is_admin,0)=0").bind(uid).first();
+ if(!d)return out({error:'Autosalloni nuk ekziston.'},404);
+ if(b.verified&&d.suspended)return out({error:'Riaktivizo autosallonin para verifikimit.'},409);
+ await dealerVerificationSchema(env.DB);
+ const old=await env.DB.prepare('SELECT verified_at FROM as_dealer_verifications WHERE user_id=?').bind(uid).first();
+ if(!!old===b.verified)return out({ok:true,verified:b.verified,verified_at:old?.verified_at||null});
+ const now=Date.now(),change=b.verified?env.DB.prepare('INSERT INTO as_dealer_verifications(user_id,verified_at,verified_by) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET verified_at=excluded.verified_at,verified_by=excluded.verified_by').bind(uid,now,u.id):env.DB.prepare('DELETE FROM as_dealer_verifications WHERE user_id=?').bind(uid);
+ await env.DB.batch([change,env.DB.prepare('INSERT INTO as_admin_audit(actor_id,action,target_type,target_id,details) VALUES (?,?,?,?,?)').bind(u.id,b.verified?'dealer_verify':'dealer_unverify','dealer',uid,'')]);
+ return out({ok:true,verified:b.verified,verified_at:b.verified?now:null});
 }
 if(p==='/api/admin/dealers/featured'&&method==='POST'){
  const u=await user(req,env.DB);if(!u||u.is_admin!==1)return out({error:'Vetëm administratori.'},403);const b=await body(req);
- if(!/^[0-9a-f-]{36}$/.test(String(b?.id||'')))return out({error:'ID i pavlefshëm'},400);
- await env.DB.prepare("INSERT INTO as_dealer_profiles (user_id,slug,featured) SELECT id,lower(replace(name,' ','-'))||'-'||substr(id,1,6),? FROM as_users WHERE id=? AND role='autosallon' ON CONFLICT(user_id) DO UPDATE SET featured=excluded.featured").bind(b.featured?1:0,b.id).run();await env.DB.prepare('INSERT INTO as_admin_audit(actor_id,action,target_type,target_id,details) VALUES (?,?,?,?,?)').bind(u.id,'dealer_featured','dealer',b.id,String(!!b.featured)).run();return out({ok:true});
+ if(!/^[0-9a-f-]{36}$/.test(String(b?.id||''))||typeof b?.featured!=='boolean')return out({error:'Kërkesë e pavlefshme.'},400);
+ const result=await env.DB.prepare("INSERT INTO as_dealer_profiles (user_id,slug,featured) SELECT id,lower(replace(name,' ','-'))||'-'||substr(id,1,6),? FROM as_users WHERE id=? AND role='autosallon' ON CONFLICT(user_id) DO UPDATE SET featured=excluded.featured").bind(b.featured?1:0,b.id).run();if(!result.meta?.changes)return out({error:'Autosalloni nuk u gjet.'},404);await env.DB.prepare('INSERT INTO as_admin_audit(actor_id,action,target_type,target_id,details) VALUES (?,?,?,?,?)').bind(u.id,'dealer_featured','dealer',b.id,String(!!b.featured)).run();return out({ok:true});
 }
 if(p==='/api/admin/delete-requests'&&method==='GET'){
  const u=await user(req,env.DB);if(!u||u.is_admin!==1)return out({error:'Vetëm administratori.'},403);
@@ -421,8 +442,8 @@ if(p==='/api/dealer/profile'&&method==='POST'){
 // Public showroom lookup for shared links.
 const dealerSlugMatch=p.match(/^\/api\/dealers\/slug\/([a-z0-9-]+)\/?$/i);
 if(dealerSlugMatch&&method==='GET'){
- const key=dealerSlugMatch[1];
- const r=await env.DB.prepare("SELECT u.id,u.name,COUNT(c.id) AS car_count,p.slug,p.address,p.city,p.phone,p.whatsapp,p.hours,p.instagram,p.facebook,p.logo_url,p.cover_url,COALESCE(p.featured,0) featured FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id LEFT JOIN as_cars c ON c.user_id=u.id AND c.status='active' WHERE u.role='autosallon' AND (lower(p.slug)=lower(?) OR u.id=?) GROUP BY u.id,u.name LIMIT 1").bind(key,key).first();
+ const key=dealerSlugMatch[1];await dealerVerificationSchema(env.DB);
+ const r=await env.DB.prepare("SELECT u.id,u.name,COUNT(c.id) AS car_count,p.slug,p.address,p.city,p.phone,p.whatsapp,p.hours,p.instagram,p.facebook,p.logo_url,p.cover_url,COALESCE(p.featured,0) featured,"+dealerVerifiedSQL+" AS dealer_verified FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id LEFT JOIN as_cars c ON c.user_id=u.id AND c.status='active' WHERE u.role='autosallon' AND (lower(p.slug)=lower(?) OR u.id=?) GROUP BY u.id,u.name LIMIT 1").bind(key,key).first();
  if(!r)return out({error:'Autosalloni nuk u gjet.'},404);
  return out({dealer:r});
 }
@@ -436,13 +457,14 @@ if(p==='/api/dealers'&&method==='GET'){
  // Parameterized search: matches partial names and cities, including mixed case.
  const q=str(url.searchParams.get('q'),80).trim();
  const city=str(url.searchParams.get('city'),70).trim();
- const sql="SELECT u.id,u.name,COUNT(c.id) AS car_count,p.slug,p.address,p.city,p.phone,p.whatsapp,p.hours,p.instagram,p.facebook,p.logo_url,p.cover_url,COALESCE(p.featured,0) featured FROM as_users u LEFT JOIN as_cars c ON c.user_id=u.id AND c.status='active' LEFT JOIN as_dealer_profiles p ON p.user_id=u.id LEFT JOIN as_dealer_order ord ON ord.user_id=u.id WHERE u.role='autosallon' AND (?='' OR instr(lower(u.name),lower(?))>0 OR instr(lower(COALESCE(p.city,'')),lower(?))>0) AND (?='' OR lower(COALESCE(p.city,''))=lower(?)) GROUP BY u.id,u.name ORDER BY CASE WHEN ord.position IS NULL THEN 1 ELSE 0 END,ord.position,featured DESC,car_count DESC,u.name ASC LIMIT 200";
+ await dealerVerificationSchema(env.DB);
+ const sql="SELECT u.id,u.name,COUNT(c.id) AS car_count,p.slug,p.address,p.city,p.phone,p.whatsapp,p.hours,p.instagram,p.facebook,p.logo_url,p.cover_url,COALESCE(p.featured,0) featured,"+dealerVerifiedSQL+" AS dealer_verified FROM as_users u LEFT JOIN as_cars c ON c.user_id=u.id AND c.status='active' LEFT JOIN as_dealer_profiles p ON p.user_id=u.id LEFT JOIN as_dealer_order ord ON ord.user_id=u.id WHERE u.role='autosallon' AND (?='' OR instr(lower(u.name),lower(?))>0 OR instr(lower(COALESCE(p.city,'')),lower(?))>0) AND (?='' OR lower(COALESCE(p.city,''))=lower(?)) GROUP BY u.id,u.name ORDER BY CASE WHEN ord.position IS NULL THEN 1 ELSE 0 END,ord.position,featured DESC,car_count DESC,u.name ASC LIMIT 200";
  const r=await env.DB.prepare(sql).bind(q,q,q,city,city).all();return out({dealers:r.results||[]});
 }
 async function attachPhotos(rows){if(!rows.length)return rows;const ids=rows.map(x=>x.id),by=new Map();for(let i=0;i<ids.length;i+=80){const group=ids.slice(i,i+80),marks=group.map(()=>'?').join(',');const found=await env.DB.prepare(`SELECT car_id,photo_key FROM as_car_photos WHERE car_id IN (${marks}) ORDER BY position ASC,created_at ASC`).bind(...group).all();for(const x of found.results||[]){if(!by.has(x.car_id))by.set(x.car_id,[]);by.get(x.car_id).push(x.photo_key)}}return rows.map(r=>({...r,photos:by.get(r.id)||(r.photo_key?[r.photo_key]:[])}))}
 if(method==='GET'&&/^\/api\/cars\/[0-9a-f-]{36}$/.test(p)){
- const carId=p.split('/')[3];
- const r=await env.DB.prepare("SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin FROM as_cars c JOIN as_users u ON u.id=c.user_id WHERE c.id=? AND c.status='active'").bind(carId).first();
+ const carId=p.split('/')[3];await dealerVerificationSchema(env.DB);
+ const r=await env.DB.prepare("SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin,"+dealerVerifiedSQL+" AS dealer_verified FROM as_cars c JOIN as_users u ON u.id=c.user_id WHERE c.id=? AND c.status='active'").bind(carId).first();
  if(!r)return out({error:'Vetura nuk u gjet.'},404);
  return out({car:safeCar((await attachPhotos([r]))[0])});
 }
