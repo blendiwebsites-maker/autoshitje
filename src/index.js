@@ -294,7 +294,7 @@ function promotionCatalogResponse(row){
 }
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'filters-route-speed-2026-12-19'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'photo-webp-2026-12-19'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
