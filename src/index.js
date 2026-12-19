@@ -856,3 +856,5 @@ const photo=p.match(/^\/api\/photos\/([0-9a-f-]{36})(?:\/([0-9]))?$/);if(photo&&
 return out({error:'Endpoint not found'},404);
 }catch(e){console.error('AutoShitje API error:',e);return out({error:'Server error. Kontrollo log-et.'},500)}
 }};
+
+// Production release: tested filter and route speed improvements (2026-12-19).
