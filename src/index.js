@@ -197,6 +197,15 @@ async function publishedCarPath(db,car){
  try{return (await withCarPaths(db,[car]))[0].public_path}catch(e){console.warn('Public link creation deferred');return legacyCarPath(car.id)}
 }
 
+// Shared public detail/asset payload, also embedded on a canonical direct URL.
+async function attachPublicPhotos(db,rows){if(!rows.length)return rows;const ids=rows.map(x=>x.id);const photos=async()=>{const by=new Map();for(let i=0;i<ids.length;i+=80){const group=ids.slice(i,i+80),marks=group.map(()=>'?').join(',');const found=await db.prepare('SELECT car_id,photo_key FROM as_car_photos WHERE car_id IN ('+marks+') ORDER BY position ASC,created_at ASC').bind(...group).all();for(const x of found.results||[]){if(!by.has(x.car_id))by.set(x.car_id,[]);by.get(x.car_id).push(x.photo_key)}}return by};const [by,linked]=await Promise.all([photos(),withCarPaths(db,rows)]);return linked.map(r=>({...r,photos:by.get(r.id)||(r.photo_key?[r.photo_key]:[])}))}
+async function publicCarDetail(db,key){
+ const [carId]=await Promise.all([carIdFromKey(db,key),dealerVerificationSchema(db)]);if(!carId)return null;
+ const row=await db.prepare("SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin,"+dealerVerifiedSQL+" AS dealer_verified FROM as_cars c JOIN as_users u ON u.id=c.user_id WHERE c.id=? AND c.status='active'").bind(carId).first();
+ return row?safeCar((await attachPublicPhotos(db,[row]))[0]):null;
+}
+const compactCar=r=>{const c=safeCar(r);delete c.description;delete c.phone;c.photos=c.photos.slice(0,1);return c};
+const jsonForHTML=data=>JSON.stringify(data).replace(/</g,'\\u003c').replace(/>/g,'\\u003e').replace(/&/g,'\\u0026');
 const seoOrigin='https://autoshitje.com';
 const seoEsc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function seoHTML(html,title,description,path,image='/social-preview.png'){
@@ -206,6 +215,8 @@ function seoHTML(html,title,description,path,image='/social-preview.png'){
   const re=new RegExp('<meta\\s+'+attribute+'="'+key+'"\\s+content="[^"]*"\\s*\\/?>','i'),tag='<meta '+attribute+'="'+key+'" content="'+seoEsc(value)+'">';
   html=re.test(html)?html.replace(re,()=>tag):html.replace('</head>',()=>tag+'</head>');
  }
+ const active=path==='/'?'ballina':path==='/veturat'||path.startsWith('/vetura/marka/')?'veturat':path==='/autosallonet'?'autosallonet':path.startsWith('/vetura/')?'vetura':path.startsWith('/autosallon/')?'showroom':'ballina';
+ html=html.replace(/<section id="([^"]+)" class="view(?: active)?">/g,(_,id)=>'<section id="'+id+'" class="view'+(id===active?' active':'')+'"'+(id===active?'':' data-nosnippet')+'>');
  return html.replace(/<link\b[^>]*\brel=["']canonical["'][^>]*>/gi,'').replace('</head>',()=>'<link rel="canonical" href="'+seoEsc(canonical)+'"></head>');
 }
 const seoHeaders={'content-type':'text/html; charset=utf-8','cache-control':'public, max-age=60'};
@@ -224,7 +235,7 @@ async function favoritesSchema(db){
 }
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'favorites-recovery-2026-12-19'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'price-seo-speed-2026-12-19'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -252,20 +263,20 @@ if(p==='/sitemap.xml'||p==='/sitemap-pages.xml'||sitemapPart){
 const detailPath=p.match(/^\/(vetura|autosallon)\/([a-z0-9-]+)\/?$/i);
 if(detailPath){
  if(!env.DB)return seoUnavailable();
- try{let title,description,canonical,image='/social-preview.png';const key=detailPath[2];
+ try{let title,description,canonical,image='/social-preview.png',initialCar=null;const key=detailPath[2];
  if(detailPath[1].toLowerCase()==='vetura'){
- const cid=await carIdFromKey(env.DB,key);if(!cid)return seoMissing();const c=await env.DB.prepare("SELECT id,brand,model,year,price,city,photo_key FROM as_cars WHERE id=? AND status='active'").bind(cid).first();if(!c)return seoMissing();canonical=(await withCarPaths(env.DB,[c]))[0].public_path;if(p!==canonical)return new Response(null,{status:301,headers:{location:seoOrigin+canonical+url.search,'cache-control':'public, max-age=300'}});const carLabel=[c.brand,c.model].filter(Boolean).join(' ').trim(),year=String(c.year??'').trim(),hasYear=year&&carLabel.split(/[^\p{L}\p{N}]+/u).includes(year);title=[carLabel,hasYear?'':year].filter(Boolean).join(' ')+' — AutoShitje';description=[carLabel,year&&!hasYear?'viti '+year:'',c.price+' €',c.city].filter(Boolean).join(', ')+'. Shiko shpalljen në AutoShitje.';if(c.photo_key)image='/api/photos/'+encodeURIComponent(c.id);
+ const c=await publicCarDetail(env.DB,key);if(!c)return seoMissing();initialCar=c;canonical=c.public_path;if(p!==canonical)return new Response(null,{status:301,headers:{location:seoOrigin+canonical+url.search,'cache-control':'public, max-age=300'}});const carLabel=[c.brand,c.model].filter(Boolean).join(' ').trim(),year=String(c.year??'').trim(),hasYear=year&&carLabel.split(/[^\p{L}\p{N}]+/u).includes(year);title=[carLabel,hasYear?'':year].filter(Boolean).join(' ')+' — AutoShitje';description=[carLabel,year&&!hasYear?'viti '+year:'',c.price+' €',c.city].filter(Boolean).join(', ')+'. Shiko shpalljen në AutoShitje.';if(c.photo_key)image='/api/photos/'+encodeURIComponent(c.id);
  }else{
  const d=await env.DB.prepare("SELECT u.id,u.name,p.city,p.slug FROM as_users u LEFT JOIN as_dealer_profiles p ON p.user_id=u.id WHERE u.role='autosallon' AND COALESCE(u.is_admin,0)=0 AND (lower(p.slug)=lower(?) OR u.id=?) LIMIT 1").bind(key,key).first();if(!d)return seoMissing();canonical='/autosallon/'+encodeURIComponent(d.slug||d.id);title=d.name+' — AutoShitje';description='Shiko veturat e autosallonit '+d.name+', '+(d.city||'Kosovë')+', në AutoShitje.';
  }
  const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!page.ok)return page;let html=seoHTML(await page.text(),title,description,canonical,image);
- // Serve the correct initial view for a shared vehicle URL before JS or other API requests run.
- if(detailPath[1].toLowerCase()==='vetura')html=html.replace('id="ballina" class="view active"','id="ballina" class="view"').replace('id="vetura" class="view"','id="vetura" class="view active"');
- return new Response(html,{headers:seoHeaders});
+ // Preload the main photo and deliver the public detail once, without a second API round trip.
+ if(initialCar){const photoKey=initialCar.photos?.[0]||initialCar.photo_key;const preload=photoKey?'<link rel="preload" as="image" fetchpriority="high" href="'+seoEsc('/api/photos/'+encodeURIComponent(initialCar.id)+'?v='+encodeURIComponent(photoKey))+'">':'';html=html.replace('</head>',()=>preload+'<script type="application/json" id="as-initial-car">'+jsonForHTML(initialCar)+'</script></head>');}
+ return new Response(html,{headers:initialCar?{...seoHeaders,'cache-control':'public, max-age=0, must-revalidate'}:seoHeaders});
  }catch(e){console.error('detail SEO',e);return seoUnavailable()}
 }
 if(p==='/'||p==='/veturat'||p==='/autosallonet'){
- const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!page.ok)return page;const titles={'/':'AutoShitje — Platforma e veturave','/veturat':'Vetura në shitje në Kosovë | AutoShitje','/autosallonet':'Autosallonet në Kosovë | AutoShitje'};return new Response(seoHTML(await page.text(),titles[p],'Kërko vetura, krahaso oferta dhe kontakto shitësit në Kosovë.',p),{headers:seoHeaders});
+ const page=await env.ASSETS.fetch(new Request(new URL('/',url),req));if(!page.ok)return page;const titles={'/':'AutoShitje — Vetura në shitje në Kosovë','/veturat':'Vetura në shitje në Kosovë | AutoShitje','/autosallonet':'Autosallonet në Kosovë | AutoShitje'};const descriptions={'/':'Blej dhe shit vetura në Kosovë me AutoShitje. Shfleto shpallje nga persona privatë dhe autosallone, krahaso çmimet dhe kontakto shitësit drejtpërdrejt.','/veturat':'Shfleto veturat në shitje në Kosovë. Filtro sipas markës, modelit, çmimit, vitit, kilometrave dhe qytetit. Kontakto shitësit direkt.','/autosallonet':'Zbulo autosallonet në Kosovë, shfleto veturat e tyre në shitje dhe kontakto autosallonet drejtpërdrejt.'};return new Response(seoHTML(await page.text(),titles[p],descriptions[p],p),{headers:seoHeaders});
 }
 if(/^\/(?:llogaria|paneli|shpall|favoritet)\/?$/.test(p)||/^\/(?:admin|verify-email|reset-password|car-ocr)(?:\.html)?\/?$/.test(p)){
  const page=await env.ASSETS.fetch(/^\/(?:llogaria|paneli|shpall|favoritet)\/?$/.test(p)?new Request(new URL('/',url),req):req);const headers=new Headers(page.headers);headers.set('x-robots-tag','noindex, nofollow');headers.set('cache-control','no-store');return new Response(page.body,{status:page.status,headers});
@@ -621,12 +632,10 @@ if(p==='/api/dealers'&&method==='GET'){
  const sql="SELECT u.id,u.name,COUNT(c.id) AS car_count,p.slug,p.address,p.city,p.phone,p.whatsapp,p.hours,p.instagram,p.facebook,p.logo_url,p.cover_url,COALESCE(p.featured,0) featured,"+dealerVerifiedSQL+" AS dealer_verified FROM as_users u LEFT JOIN as_cars c ON c.user_id=u.id AND c.status='active' LEFT JOIN as_dealer_profiles p ON p.user_id=u.id LEFT JOIN as_dealer_order ord ON ord.user_id=u.id WHERE u.role='autosallon' AND COALESCE(u.is_admin,0)=0 AND (?='' OR instr(lower(u.name),lower(?))>0 OR instr(lower(COALESCE(p.city,'')),lower(?))>0) AND (?='' OR lower(COALESCE(p.city,''))=lower(?)) GROUP BY u.id,u.name ORDER BY CASE WHEN ord.position IS NULL THEN 1 ELSE 0 END,ord.position,featured DESC,car_count DESC,u.name ASC LIMIT 200";
  const r=await env.DB.prepare(sql).bind(q,q,q,city,city).all();return out({dealers:r.results||[]});
 }
-async function attachPhotos(rows){if(!rows.length)return rows;const ids=rows.map(x=>x.id),by=new Map();for(let i=0;i<ids.length;i+=80){const group=ids.slice(i,i+80),marks=group.map(()=>'?').join(',');const found=await env.DB.prepare(`SELECT car_id,photo_key FROM as_car_photos WHERE car_id IN (${marks}) ORDER BY position ASC,created_at ASC`).bind(...group).all();for(const x of found.results||[]){if(!by.has(x.car_id))by.set(x.car_id,[]);by.get(x.car_id).push(x.photo_key)}}return withCarPaths(env.DB,rows.map(r=>({...r,photos:by.get(r.id)||(r.photo_key?[r.photo_key]:[])})))}
+function attachPhotos(rows){return attachPublicPhotos(env.DB,rows)}
 if(method==='GET'&&p.startsWith('/api/cars/')&&(carUuid.test(p.split('/')[3]||'')||publicCarKey.test(p.split('/')[3]||''))&&p.split('/').length===4){
- const carId=await carIdFromKey(env.DB,p.split('/')[3]);if(!carId)return out({error:'Vetura nuk u gjet.'},404);await dealerVerificationSchema(env.DB);
- const r=await env.DB.prepare("SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin,"+dealerVerifiedSQL+" AS dealer_verified FROM as_cars c JOIN as_users u ON u.id=c.user_id WHERE c.id=? AND c.status='active'").bind(carId).first();
- if(!r)return out({error:'Vetura nuk u gjet.'},404);
- return out({car:safeCar((await attachPhotos([r]))[0])});
+ const car=await publicCarDetail(env.DB,p.split('/')[3]);if(!car)return out({error:'Vetura nuk u gjet.'},404);
+ return out({car});
 }
 if(p==='/api/cars'&&method==='GET'){
  await dealerVerificationSchema(env.DB);
@@ -637,7 +646,7 @@ if(p==='/api/cars'&&method==='GET'){
  // Only the main listing's first page asks for this placement; other consumers remain unchanged.
  let promotions=[];if(url.searchParams.get('promotions')==='1'&&offset===0&&!dealer&&rawIds===null&&total>0){try{const promoted=await env.DB.prepare("SELECT matching.*,p.position AS promotion_position,p.ends_at AS promotion_ends_at FROM ("+sql+") matching JOIN as_admin_promotions p ON p.type='car' AND p.target_id=matching.id WHERE p.enabled=1 AND p.starts_at<=datetime('now') AND p.ends_at>datetime('now') AND NOT EXISTS(SELECT 1 FROM as_admin_suspensions x WHERE x.user_id=matching.user_id) ORDER BY p.position,p.created_at DESC,p.target_id LIMIT 20").bind(...args).all();promotions=(await attachPhotos(promoted.results||[])).map(r=>({...safeCar(r),type:'car',target_id:r.id,title:[r.brand,r.model].filter(Boolean).join(' '),position:r.promotion_position,ends_at:r.promotion_ends_at}));}catch(e){console.warn('Sponsored listings unavailable');}}
  const sortMap={newest:'c.created_at DESC',price_asc:'c.price ASC, c.created_at DESC',price_desc:'c.price DESC, c.created_at DESC',year_desc:'c.year DESC, c.created_at DESC',year_asc:'c.year ASC, c.created_at DESC',km_asc:'c.km ASC, c.created_at DESC',km_desc:'c.km DESC, c.created_at DESC'};const sort=url.searchParams.get('sort')||'newest';sql+=' ORDER BY '+(dealer?'c.pinned DESC, ':'')+(Object.hasOwn(sortMap,sort)?sortMap[sort]:sortMap.newest)+', c.id DESC LIMIT ? OFFSET ?';args.push(limit+1,offset);
- const result=await env.DB.prepare(sql).bind(...args).all();const rows=result.results||[];const hasMore=rows.length>limit;return out({cars:(await attachPhotos(rows.slice(0,limit))).map(safeCar),hasMore,nextOffset:offset+Math.min(rows.length,limit),total,promotions});
+ const result=await env.DB.prepare(sql).bind(...args).all();const rows=result.results||[];const hasMore=rows.length>limit;return out({cars:(await attachPhotos(rows.slice(0,limit))).map(url.searchParams.get('compact')==='1'?compactCar:safeCar),hasMore,nextOffset:offset+Math.min(rows.length,limit),total,promotions});
 }
 // Showroom owners can pin at most three active cars.
 const pinMatch=p.match(/^\/api\/cars\/([0-9a-f-]{36})\/pin$/);
@@ -737,8 +746,13 @@ if(pm&&method==='POST'){
  try{await env.DB.prepare('INSERT INTO as_car_photos (id,car_id,photo_key,position) VALUES (?,?,?,?)').bind(id(),pm[1],key,count.n).run();if(count.n===0)await env.DB.prepare('UPDATE as_cars SET photo_key=? WHERE id=?').bind(key,pm[1]).run()}catch(e){await env.PHOTOS.delete(key);throw e}return out({ok:true,key,count:count.n+1});
 }
 const photo=p.match(/^\/api\/photos\/([0-9a-f-]{36})(?:\/([0-9]))?$/);if(photo&&method==='GET'){
- if(!env.PHOTOS)return out({error:'Photos unavailable'},503);const car=await env.DB.prepare("SELECT id,photo_key FROM as_cars WHERE id=? AND status IN ('active','sold')").bind(photo[1]).first();if(!car)return out({error:'Photo missing'},404);
- const index=Number(photo[2]||0),version=url.searchParams.get('v');let key;if(version){const pic=await env.DB.prepare('SELECT photo_key FROM as_car_photos WHERE car_id=? AND photo_key=? LIMIT 1').bind(photo[1],version).first();key=pic?.photo_key||(car.photo_key===version?version:null)}else{const pic=await env.DB.prepare('SELECT photo_key FROM as_car_photos WHERE car_id=? ORDER BY position ASC,created_at ASC LIMIT 1 OFFSET ?').bind(photo[1],index).first();key=pic?.photo_key||(index===0?car.photo_key:null);}if(!key)return out({error:'Photo missing'},404);const obj=await env.PHOTOS.get(key);if(!obj)return out({error:'Photo missing'},404);return new Response(obj.body,{headers:{'content-type':obj.httpMetadata?.contentType||'image/jpeg','cache-control':'public, max-age=60, must-revalidate','x-content-type-options':'nosniff','referrer-policy':'strict-origin-when-cross-origin'}})
+ if(!env.PHOTOS)return out({error:'Photos unavailable'},503);
+ const index=Number(photo[2]||0),version=url.searchParams.get('v');
+ const row=version?await env.DB.prepare("SELECT COALESCE((SELECT photo_key FROM as_car_photos WHERE car_id=c.id AND photo_key=? LIMIT 1),CASE WHEN c.photo_key=? THEN c.photo_key END) AS photo_key FROM as_cars c WHERE c.id=? AND c.status IN ('active','sold')").bind(version,version,photo[1]).first():await env.DB.prepare("SELECT COALESCE((SELECT photo_key FROM as_car_photos WHERE car_id=c.id ORDER BY position ASC,created_at ASC LIMIT 1 OFFSET ?),CASE WHEN ?=0 THEN c.photo_key END) AS photo_key FROM as_cars c WHERE c.id=? AND c.status IN ('active','sold')").bind(index,index,photo[1]).first();
+ const key=row?.photo_key;if(!key)return out({error:'Photo missing'},404);
+ const etag='"'+encodeURIComponent(key)+'"',headers={'etag':etag,'cache-control':'public, max-age=60, must-revalidate','x-content-type-options':'nosniff','referrer-policy':'strict-origin-when-cross-origin'};
+ if((req.headers.get('if-none-match')||'').split(',').some(x=>x.trim().replace(/^W\//,'')===etag))return new Response(null,{status:304,headers});
+ const obj=await env.PHOTOS.get(key);if(!obj)return out({error:'Photo missing'},404);return new Response(obj.body,{headers:{...headers,'content-type':obj.httpMetadata?.contentType||'image/jpeg'}})
 }
 return out({error:'Endpoint not found'},404);
 }catch(e){console.error('AutoShitje API error:',e);return out({error:'Server error. Kontrollo log-et.'},500)}

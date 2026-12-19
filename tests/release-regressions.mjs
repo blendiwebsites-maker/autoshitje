@@ -18,6 +18,7 @@ CREATE TABLE as_users(id TEXT PRIMARY KEY,name TEXT,email TEXT,role TEXT,is_admi
 CREATE TABLE as_sessions(token_hash TEXT,user_id TEXT,expires_at INTEGER);
 CREATE TABLE as_admin_suspensions(user_id TEXT);
 CREATE TABLE as_cars(id TEXT PRIMARY KEY,user_id TEXT,brand TEXT,model TEXT,year INTEGER,price INTEGER,city TEXT,photo_key TEXT,status TEXT);
+CREATE TABLE as_car_photos(car_id TEXT,photo_key TEXT,position INTEGER,created_at TEXT);
 `);
 class Stmt{
  constructor(q,args=[]){this.q=q;this.args=args;}
