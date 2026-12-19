@@ -233,9 +233,27 @@ const dealerVerifiedSQL="CASE WHEN u.role='autosallon' AND COALESCE(u.is_admin,0
 async function favoritesSchema(db){
  await db.prepare('CREATE TABLE IF NOT EXISTS as_favorites (user_id TEXT NOT NULL REFERENCES as_users(id) ON DELETE CASCADE,car_id TEXT NOT NULL REFERENCES as_cars(id) ON DELETE CASCADE,PRIMARY KEY(user_id,car_id))').run();
 }
+// Private price catalog. There is deliberately no public purchase or payment route.
+const PROMOTION_PACKAGES=[
+ {id:'car_7',label:'VIP veturë',days:7,cars:1,dealer:false,default_price_cents:300},
+ {id:'car_14',label:'VIP veturë',days:14,cars:1,dealer:false,default_price_cents:500},
+ {id:'car_30',label:'VIP veturë',days:30,cars:1,dealer:false,default_price_cents:900},
+ {id:'dealer_30',label:'Autosallon VIP',days:30,cars:0,dealer:true,default_price_cents:1500},
+ {id:'dealer_5_30',label:'Autosallon + 5 vetura VIP',days:30,cars:5,dealer:true,default_price_cents:3000},
+ {id:'dealer_10_30',label:'Autosallon + 10 vetura VIP',days:30,cars:10,dealer:true,default_price_cents:5000}
+];
+async function promotionCatalog(db){
+ await db.prepare('CREATE TABLE IF NOT EXISTS as_promotion_catalog (id INTEGER PRIMARY KEY CHECK(id=1),prices_json TEXT NOT NULL,revision INTEGER NOT NULL,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_by TEXT,update_nonce TEXT)').run();
+ await db.prepare('INSERT OR IGNORE INTO as_promotion_catalog(id,prices_json,revision) VALUES(1,?,1)').bind(JSON.stringify(Object.fromEntries(PROMOTION_PACKAGES.map(p=>[p.id,p.default_price_cents])))).run();
+ return await db.prepare('SELECT prices_json,revision FROM as_promotion_catalog WHERE id=1').first();
+}
+function promotionCatalogResponse(row){
+ const prices=JSON.parse(row.prices_json);
+ return {packages:PROMOTION_PACKAGES.map(({default_price_cents,...p})=>({...p,price_cents:prices[p.id]??default_price_cents})),revision:Number(row.revision),purchasing_enabled:false,payment_status:'disabled'};
+}
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'price-seo-speed-2026-12-19'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'promotion-catalog-admin-only-2026-12-19'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -386,6 +404,21 @@ if(p.startsWith('/api/admin/')){
   operations.push(env.DB.prepare('DELETE FROM as_users WHERE id=? AND is_admin=0').bind(id));
   operations.push(env.DB.prepare('INSERT INTO as_admin_audit(actor_id,action,target_type,target_id,details) VALUES (?,?,?,?,?)').bind(u.id,'user_delete','user',id,JSON.stringify({email:target.email,cars:carIds.length,photos:'R2 files preserved for safety'})));
   await env.DB.batch(operations);return out({ok:true,cars:carIds.length,note:'Fotografitë në R2 ruhen për siguri; pastrimi i tyre bëhet veçmas.'});
+ }
+ if(p==='/api/admin/promotion-packages'&&method==='GET'){
+  return out(promotionCatalogResponse(await promotionCatalog(env.DB)));
+ }
+ if(p==='/api/admin/promotion-packages'&&method==='POST'){
+  const b=await body(req),prices=b?.prices;
+  if(!b||Object.keys(b).some(k=>!['revision','prices'].includes(k))||!Number.isSafeInteger(b.revision)||b.revision<1||!prices||typeof prices!=='object'||Array.isArray(prices)||Object.keys(prices).length!==PROMOTION_PACKAGES.length||!PROMOTION_PACKAGES.every(p=>Object.hasOwn(prices,p.id)&&Number.isSafeInteger(prices[p.id])&&prices[p.id]>=1&&prices[p.id]<=1000000))return out({error:'Çmimet ose versioni nuk janë validë.'},400);
+  await promotionCatalog(env.DB);
+  const nonce=id(),json=JSON.stringify(Object.fromEntries(PROMOTION_PACKAGES.map(p=>[p.id,prices[p.id]])));
+  const result=await env.DB.batch([
+   env.DB.prepare("UPDATE as_promotion_catalog SET prices_json=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP,updated_by=?,update_nonce=? WHERE id=1 AND revision=?").bind(json,u.id,nonce,b.revision),
+   env.DB.prepare("INSERT INTO as_admin_audit(actor_id,action,target_type,target_id,details) SELECT ?,'promotion_prices_update','promotion_catalog','1',? WHERE EXISTS(SELECT 1 FROM as_promotion_catalog WHERE id=1 AND update_nonce=?)").bind(u.id,json,nonce)
+  ]);
+  if(!result[0].meta?.changes)return out({error:'Çmimet janë ndryshuar ndërkohë. Ringarko paketat para ruajtjes.'},409);
+  return out(promotionCatalogResponse({prices_json:json,revision:b.revision+1}));
  }
  if(p==='/api/admin/promotions'&&method==='GET'){
   const r=await env.DB.prepare("SELECT p.*,CASE WHEN p.type='car' THEN c.brand||' '||c.model ELSE u.name END AS title,CASE WHEN p.enabled=1 AND p.starts_at<=datetime('now') AND p.ends_at>datetime('now') AND ((p.type='car' AND c.status='active') OR (p.type='dealer' AND u.role='autosallon')) THEN 1 ELSE 0 END AS live FROM as_admin_promotions p LEFT JOIN as_cars c ON p.type='car' AND c.id=p.target_id LEFT JOIN as_users u ON p.type='dealer' AND u.id=p.target_id ORDER BY p.position ASC,p.created_at DESC").all();return out({promotions:r.results||[]});
