@@ -57,7 +57,34 @@ $('as-crop-start').onclick=async()=>{const file=$('as-ocr-files').files[0];if(!f
 canvas.onpointerdown=e=>{if(!cropSource)return;start=point(e);cropSelection=null;canvas.setPointerCapture(e.pointerId);redraw()};canvas.onpointermove=e=>{if(!start)return;const p=point(e);cropSelection={x:Math.min(p.x,start.x),y:Math.min(p.y,start.y),w:Math.abs(p.x-start.x),h:Math.abs(p.y-start.y)};redraw()};canvas.onpointerup=()=>{start=null;$('as-crop-add').disabled=!(cropSelection?.w>30&&cropSelection?.h>30)};canvas.onpointercancel=()=>{start=null};
 function closeCrop(){cropSource?.close?.();cropSource=null;cropSelection=null;start=null;$('as-crop-box').hidden=true;$('as-crop-add').disabled=true;canvas.width=1;canvas.height=1}
 $('as-crop-close').onclick=closeCrop;$('as-crop-add').onclick=()=>{if(!cropSource||!cropSelection||photos.length>=10)return;const r=cropSelection,scale=cropSource.width/canvas.width,scaley=cropSource.height/canvas.height;const c=document.createElement('canvas');c.width=Math.max(1,Math.round(r.w*scale));c.height=Math.max(1,Math.round(r.h*scaley));c.getContext('2d').drawImage(cropSource,r.x*scale,r.y*scaley,r.w*scale,r.h*scaley,0,0,c.width,c.height);c.toBlob(b=>{if(b){addFiles([new File([b],'foto-nga-screenshot.jpg',{type:'image/jpeg'})]);closeCrop()}},'image/jpeg',.9)};
-async function compress(file){let bitmap;try{bitmap=await createImageBitmap(file);const c=document.createElement('canvas'),ctx=c.getContext('2d');let side=1800;for(let n=0;n<5;n++){const scale=Math.min(1,side/Math.max(bitmap.width,bitmap.height));c.width=Math.max(1,Math.round(bitmap.width*scale));c.height=Math.max(1,Math.round(bitmap.height*scale));ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(bitmap,0,0,c.width,c.height);const b=await new Promise(r=>c.toBlob(r,'image/jpeg',.85-n*.05));if(b&&b.size<=1100000)return b;side=Math.round(side*.8)}}catch(e){if(file.size<=1100000)return file;throw Error('Fotografia nuk u përpunua.')}finally{bitmap?.close()}throw Error('Fotografia nuk u kompresua.')}
+async function compress(file){
+ const allowed=['image/jpeg','image/png','image/webp'],MAX_BYTES=1100000,TARGET_BYTES=350000,SMALL_BYTES=140000;
+ if(!allowed.includes(file.type)||file.size<100||file.size>20*1024*1024)throw Error('Përdor JPG, PNG ose WebP deri 20 MB.');
+ let bitmap,canvas,best=null;
+ try{
+  bitmap=await createImageBitmap(file);
+  const longest=Math.max(bitmap.width,bitmap.height);
+  if(longest<=1800&&file.size<=SMALL_BYTES)return file;
+  if(longest<=1800&&file.size<=MAX_BYTES)best=file;
+  canvas=document.createElement('canvas');
+  const ctx=canvas.getContext('2d');if(!ctx)throw Error('Canvas unavailable');
+  let webp=true;
+  for(const [side,quality] of [[1800,.86],[1800,.78],[1600,.78],[1440,.74],[1152,.68],[921,.60]]){
+   const scale=Math.min(1,side/longest);
+   canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+   ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
+   let blob=webp?await new Promise(r=>canvas.toBlob(r,'image/webp',quality)):null;
+   if(!blob||blob.type!=='image/webp'){webp=false;blob=await new Promise(r=>canvas.toBlob(r,'image/jpeg',quality));}
+   if(blob&&allowed.includes(blob.type)&&blob.size>=100&&blob.size<=MAX_BYTES){
+    if(!best||blob.size<best.size)best=blob;
+    if(best.size<=TARGET_BYTES)return best;
+   }
+  }
+  if(best)return best;
+ }catch(e){if(best)return best;if(file.size<=MAX_BYTES)return file;throw Error('Fotografia nuk u përpunua. Provo një tjetër.');}
+ finally{bitmap?.close();if(canvas){canvas.width=1;canvas.height=1;}}
+ throw Error('Fotografia nuk u kompresua.');
+}
 function showDuplicate(err,status,host){
  status.setAttribute('data-duplicate','');status.textContent='⚠ Shpallja ekziston tashmë. Nuk u publikua përsëri.';
  host.replaceChildren();
