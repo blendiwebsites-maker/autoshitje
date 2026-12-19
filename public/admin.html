@@ -263,4 +263,4 @@ $('#userSearch').oninput=renderUsers;$('#userRole').onchange=renderUsers;$('#car
   busy=true;save.disabled=true;message.textContent='Duke ruajtur…';try{await post('/api/admin/cars/'+encodeURIComponent(active.id)+'/edit',{revision:active.revision,changes});feedback.textContent='✓ Shpallja u përditësua me sukses.';busy=false;dialog.close();await loadAdminCars(adminCarPage)}catch(err){message.textContent=err.message}finally{busy=false;save.disabled=false}
  });
 })();
-</script><script src="/admin-car-import.js?v=duplicate-2" defer></script><script src="/admin-reports.js" defer></script></body></html>
+</script><script src="/admin-car-import.js?v=photo-webp-1" defer></script><script src="/admin-reports.js" defer></script></body></html>
