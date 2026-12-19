@@ -103,8 +103,22 @@ function duplicateFilter(data,hashes=[]){
  if(hashes.length){sql+=" OR (c.status='active' AND EXISTS(SELECT 1 FROM as_listing_photo_fingerprints f WHERE f.car_id=c.id AND f.digest IN ("+hashes.map(()=>'?').join(',')+")))";args.push(...hashes)}
  return {sql:sql+')',args};
 }
-const duplicateResponse=()=>out({error:'Shpallja nuk u publikua: kjo veturë duket se është publikuar tashmë. Kontrollo shpalljet ekzistuese ose përditëso shpalljen e mëparshme.',code:'DUPLICATE_LISTING'},409);
-async function findDuplicate(db,filter){return await db.prepare('SELECT 1 AS found FROM as_cars c WHERE '+filter.sql+' LIMIT 1').bind(...filter.args).first()}
+async function findDuplicate(db,filter){
+ return await db.prepare("SELECT c.id,c.brand,c.model,c.year,c.km,c.price,c.city,c.status FROM as_cars c WHERE "+filter.sql+" ORDER BY CASE WHEN c.status='active' THEN 0 ELSE 1 END,c.created_at DESC,c.id LIMIT 1").bind(...filter.args).first();
+}
+async function duplicateResponse(db,match){
+ const duplicate=match?{...match,public_path:match.status==='active'?await publishedCarPath(db,match):null}:null;
+ return out({error:'Shpallja ekziston tashmë. Publikimi u ndalua për të mos krijuar dublikatë.',code:'DUPLICATE_LISTING',duplicate},409);
+}
+async function adminDuplicateCheck(req,env,u){
+ const b=await body(req);if(!b||typeof b!=='object'||b.permission!==true)return out({error:'Konfirmo të drejtën për publikimin e materialit.'},400);
+ const data={owner:str(b.owner_id,36)||u.id,brand:str(b.brand,70),model:str(b.model,70),city:str(b.city,70),year:Number(b.year),km:Number(b.km),price:Number(b.price),phone:str(b.phone,35),description:str(b.description,2500)};
+ if(!/^[0-9a-f-]{36}$/.test(data.owner)||!data.brand||!data.model||!data.city||!String(b.km??'').trim()||!/^\+?[0-9 ()-]{8,35}$/.test(data.phone)||data.phone.replace(/\D/g,'').length<8||data.phone.replace(/\D/g,'').length>15||!Number.isInteger(data.year)||data.year<1950||data.year>new Date().getFullYear()+1||!Number.isInteger(data.km)||data.km<0||data.km>3000000||!Number.isFinite(data.price)||data.price<=0||data.price>10000000)return out({error:'Kontrollo markën, modelin, vitin, kilometrat, çmimin, qytetin dhe telefonin.'},400);
+ const target=await env.DB.prepare("SELECT id FROM as_users WHERE id=? AND (role='autosallon' OR id=?) AND NOT EXISTS(SELECT 1 FROM as_admin_suspensions WHERE user_id=as_users.id)").bind(data.owner,u.id).first();
+ if(!target)return out({error:'Autosalloni nuk ekziston ose është pezulluar.'},400);
+ const match=await findDuplicate(env.DB,duplicateFilter(data));
+ return match?duplicateResponse(env.DB,match):out({ok:true});
+}
 async function publishWithPhotos(req,env,u,isAdmin=false){
   if(!env.PHOTOS)return out({error:'Ruajtja e fotografive nuk është lidhur.'},503);
   if(!/^multipart\/form-data;/.test(req.headers.get('content-type')||'')||Number(req.headers.get('content-length')||0)>16*1024*1024)return out({error:'Ngarkimi nuk është i vlefshëm ose është tepër i madh.'},413);
@@ -126,7 +140,7 @@ async function publishWithPhotos(req,env,u,isAdmin=false){
   return out({ok:true,id:cid,public_path:await publishedCarPath(env.DB,{id:cid,brand,model,year}),photos:stored.length},201);
   }
   const data={owner,brand,model,year,km,price,phone,description,city};
-  const initialFilter=duplicateFilter(data);if(await findDuplicate(env.DB,initialFilter))return duplicateResponse();
+  const initialFilter=duplicateFilter(data),initialMatch=await findDuplicate(env.DB,initialFilter);if(initialMatch)return duplicateResponse(env.DB,initialMatch);
   const ordered=[photos[main],...photos.filter((_,i)=>i!==main)],cid=id(),stored=[],validated=[];
   // Validate and fingerprint before writing anything to R2.
   for(const f of ordered){
@@ -135,7 +149,7 @@ async function publishWithPhotos(req,env,u,isAdmin=false){
    validated.push({bytes,type:f.type,digest:hex(await crypto.subtle.digest('SHA-256',bytes))});
   }
   await fingerprintSchema(env.DB);
-  const filter=duplicateFilter(data,[...new Set(validated.map(x=>x.digest))]);if(await findDuplicate(env.DB,filter))return duplicateResponse();
+  const filter=duplicateFilter(data,[...new Set(validated.map(x=>x.digest))]),photoMatch=await findDuplicate(env.DB,filter);if(photoMatch)return duplicateResponse(env.DB,photoMatch);
   try{
    for(const f of validated){const key=`cars/${cid}/${id()}`;await env.PHOTOS.put(key,f.bytes,{httpMetadata:{contentType:f.type}});stored.push(key)}
    // The final INSERT is conditional inside the transaction, so simultaneous submissions cannot both succeed.
@@ -147,7 +161,7 @@ async function publishWithPhotos(req,env,u,isAdmin=false){
     ]),
     ...(isAdmin?[env.DB.prepare('INSERT INTO as_admin_audit(actor_id,action,target_type,target_id,details) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM as_cars WHERE id=?)').bind(u.id,'car_import','car',cid,JSON.stringify({owner,photos:stored.length}),cid)]:[])
    ]);
-   if(!result[0]?.meta?.changes){for(const k of stored)await env.PHOTOS.delete(k).catch(()=>{});return duplicateResponse()}
+   if(!result[0]?.meta?.changes){for(const k of stored)await env.PHOTOS.delete(k).catch(()=>{});return duplicateResponse(env.DB,await findDuplicate(env.DB,filter))}
   }catch(e){for(const k of stored)await env.PHOTOS.delete(k).catch(()=>{});throw e}
   return out({ok:true,id:cid,public_path:await publishedCarPath(env.DB,{id:cid,brand,model,year}),photos:stored.length},201);
  }
@@ -458,6 +472,7 @@ if(p.startsWith('/api/admin/')){
  if(p==='/api/admin/users'&&method==='GET'){
   await mailSchema(env.DB);const r=await env.DB.prepare('SELECT u.id,u.name,u.email,u.role,u.is_admin,u.created_at,CASE WHEN x.user_id IS NULL THEN 0 ELSE 1 END AS suspended,CASE WHEN v.user_id IS NULL THEN 0 ELSE 1 END AS email_verified FROM as_users u LEFT JOIN as_admin_suspensions x ON x.user_id=u.id LEFT JOIN as_verified_email v ON v.user_id=u.id AND v.email=u.email ORDER BY u.created_at DESC LIMIT 200').all();return out({users:r.results||[]});
  }
+ if(p==='/api/admin/import-car/check-duplicate'&&method==='POST')return await adminDuplicateCheck(req,env,u);
  if(p==='/api/admin/import-car'&&method==='POST')return await publishWithPhotos(req,env,u,true);
  if(p==='/api/admin/cars'&&method==='GET'){
   const q=str(url.searchParams.get('q'),120),status=str(url.searchParams.get('status'),15),offset=Math.max(0,Math.min(100000,Math.trunc(Number(url.searchParams.get('offset'))||0))),limit=Math.max(1,Math.min(200,Math.trunc(Number(url.searchParams.get('limit'))||50)));if(status&&!['active','sold','deleted'].includes(status))return out({error:'Status i pavlefshëm.'},400);

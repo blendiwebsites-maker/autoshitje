@@ -58,5 +58,45 @@ canvas.onpointerdown=e=>{if(!cropSource)return;start=point(e);cropSelection=null
 function closeCrop(){cropSource?.close?.();cropSource=null;cropSelection=null;start=null;$('as-crop-box').hidden=true;$('as-crop-add').disabled=true;canvas.width=1;canvas.height=1}
 $('as-crop-close').onclick=closeCrop;$('as-crop-add').onclick=()=>{if(!cropSource||!cropSelection||photos.length>=10)return;const r=cropSelection,scale=cropSource.width/canvas.width,scaley=cropSource.height/canvas.height;const c=document.createElement('canvas');c.width=Math.max(1,Math.round(r.w*scale));c.height=Math.max(1,Math.round(r.h*scaley));c.getContext('2d').drawImage(cropSource,r.x*scale,r.y*scaley,r.w*scale,r.h*scaley,0,0,c.width,c.height);c.toBlob(b=>{if(b){addFiles([new File([b],'foto-nga-screenshot.jpg',{type:'image/jpeg'})]);closeCrop()}},'image/jpeg',.9)};
 async function compress(file){let bitmap;try{bitmap=await createImageBitmap(file);const c=document.createElement('canvas'),ctx=c.getContext('2d');let side=1800;for(let n=0;n<5;n++){const scale=Math.min(1,side/Math.max(bitmap.width,bitmap.height));c.width=Math.max(1,Math.round(bitmap.width*scale));c.height=Math.max(1,Math.round(bitmap.height*scale));ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(bitmap,0,0,c.width,c.height);const b=await new Promise(r=>c.toBlob(r,'image/jpeg',.85-n*.05));if(b&&b.size<=1100000)return b;side=Math.round(side*.8)}}catch(e){if(file.size<=1100000)return file;throw Error('Fotografia nuk u përpunua.')}finally{bitmap?.close()}throw Error('Fotografia nuk u kompresua.')}
-form.onsubmit=async e=>{e.preventDefault();if(busy)return;const status=$('as-import-status'),button=$('as-import-submit');$('as-import-link').replaceChildren();if(!photos.length){status.textContent='Shto të paktën një foto të veturës.';return}const data=Object.fromEntries(new FormData(form));data.permission=fields.permission.checked;data.main_photo=main;if(data.owner_id==='self')delete data.owner_id;if(!confirm('Publiko '+data.brand+' '+data.model+' me '+photos.length+' fotografi?'))return;busy=true;button.disabled=true;try{const payload=new FormData();payload.append('data',JSON.stringify(data));for(let i=0;i<photos.length;i++){status.textContent='Po përpunohet foto '+(i+1)+'/'+photos.length+'…';const img=await compress(photos[i]);payload.append('photos',img,'vetura-'+i+(img.type==='image/png'?'.png':img.type==='image/webp'?'.webp':'.jpg'))}status.textContent='Po publikohet vetura…';const result=await api('/api/admin/import-car',{method:'POST',body:payload});if(!result.id)throw Error('Publikimi nuk u konfirmua.');status.textContent='✓ Vetura u publikua me '+result.photos+' fotografi.';const link=document.createElement('a');link.href=result.public_path||'/vetura/'+encodeURIComponent(result.id);link.target='_blank';link.rel='noopener';link.textContent='Shiko veturën e publikuar ↗';$('as-import-link').append(link);form.reset();autoFilled.clear();photos.length=0;main=0;showPhotos();$('as-ocr-files').value='';$('as-ocr-text').value='';$('as-ocr-status').textContent='';closeCrop();await load()}catch(err){status.textContent=err.message||'Publikimi dështoi. Provo përsëri.'}finally{busy=false;button.disabled=false}};
+function showDuplicate(err,status,host){
+ status.setAttribute('data-duplicate','');status.textContent='⚠ Shpallja ekziston tashmë. Nuk u publikua përsëri.';
+ host.replaceChildren();
+ const car=err.duplicate;if(!car)return;
+ const card=document.createElement('div');card.className='duplicate-card';
+ const title=document.createElement('strong');title.textContent=[car.brand,car.model].filter(Boolean).join(' ');
+ const facts=document.createElement('p');facts.className='sub';
+ const fmt=n=>Number(n).toLocaleString('de-DE',{maximumFractionDigits:2});
+ facts.textContent=[car.year,fmt(car.km)+' km',fmt(car.price)+' €',car.city,car.status==='sold'?'E shitur':'Aktive'].filter(Boolean).join(' · ');
+ const actions=document.createElement('div');actions.className='tools';
+ if(typeof car.public_path==='string'&&/^\/vetura\/[a-z0-9-]+$/i.test(car.public_path)&&car.status==='active'){
+  const link=document.createElement('a');link.className='button';link.href=car.public_path;link.target='_blank';link.rel='noopener';link.textContent='Shiko shpalljen ekzistuese';actions.append(link);
+ }
+ if(/^[0-9a-f-]{36}$/.test(String(car.id||''))){
+  const edit=document.createElement('button');edit.type='button';edit.dataset.editCar=car.id;edit.textContent='Ndrysho shpalljen';actions.append(edit);
+ }
+ card.append(title,facts,actions);host.append(card);
+}
+form.onsubmit=async e=>{
+ e.preventDefault();if(busy)return;
+ const status=$('as-import-status'),button=$('as-import-submit'),host=$('as-import-link');
+ host.replaceChildren();status.removeAttribute('data-duplicate');
+ if(!photos.length){status.textContent='Shto të paktën një foto të veturës.';return}
+ const data=Object.fromEntries(new FormData(form));data.permission=fields.permission.checked;data.main_photo=main;if(data.owner_id==='self')delete data.owner_id;
+ // Snapshot the selected files for this submission while the duplicate check runs.
+ const selectedPhotos=photos.slice();busy=true;button.disabled=true;
+ try{
+  status.textContent='Po kontrollohen shpalljet ekzistuese…';
+  await api('/api/admin/import-car/check-duplicate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
+  if(!confirm('Publiko '+data.brand+' '+data.model+' me '+selectedPhotos.length+' fotografi?')){status.textContent='Publikimi u anulua.';return}
+  const payload=new FormData();payload.append('data',JSON.stringify(data));
+  for(let i=0;i<selectedPhotos.length;i++){status.textContent='Po përpunohet foto '+(i+1)+'/'+selectedPhotos.length+'…';const img=await compress(selectedPhotos[i]);payload.append('photos',img,'vetura-'+i+(img.type==='image/png'?'.png':img.type==='image/webp'?'.webp':'.jpg'))}
+  status.textContent='Po kontrollohen fotografitë dhe publikohet vetura…';
+  const result=await api('/api/admin/import-car',{method:'POST',body:payload});
+  if(!result.id)throw Error('Publikimi nuk u konfirmua.');
+  status.textContent='✓ Vetura u publikua me '+result.photos+' fotografi.';
+  const link=document.createElement('a');link.href=result.public_path||'/vetura/'+encodeURIComponent(result.id);link.target='_blank';link.rel='noopener';link.textContent='Shiko veturën e publikuar ↗';host.append(link);
+  form.reset();autoFilled.clear();photos.length=0;main=0;showPhotos();$('as-ocr-files').value='';$('as-ocr-text').value='';$('as-ocr-status').textContent='';closeCrop();await load();
+ }catch(err){if(err.code==='DUPLICATE_LISTING')showDuplicate(err,status,host);else status.textContent=err.message||'Publikimi dështoi. Provo përsëri.'}
+ finally{busy=false;button.disabled=false}
+};
 })();

@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const src=fs.readFileSync(new URL('../public/admin-car-import.js',import.meta.url),'utf8');
+const html=fs.readFileSync(new URL('../public/admin.html',import.meta.url),'utf8');
+assert.ok(html.includes('err.code=j.code;err.duplicate=j.duplicate'));
+assert.ok(html.includes('id="as-import-link"'));
+const script=src.slice(src.indexOf('function showDuplicate('),src.lastIndexOf('})();'));
+const node=(tag='div')=>({tag,dataset:{},attributes:{},children:[],textContent:'',append(...children){this.children.push(...children)},replaceChildren(...children){this.children=children},setAttribute(k,v){this.attributes[k]=v},removeAttribute(k){delete this.attributes[k]}});
+const match={id:'00000000-0000-0000-0000-000000000001',brand:'Volkswagen',model:'Golf 7',year:2016,km:125413,price:8900,city:'Gjilan',status:'active',public_path:'/vetura/volkswagen-golf-7-2016-1001'};
+async function scenario(stage,car=match){
+ const elements=new Map(),$=k=>{if(!elements.has(k))elements.set(k,node());return elements.get(k)};
+ const form={reset(){throw Error('Duplicate must preserve form')}};
+ let confirmed=0,compressed=0;const calls=[];
+ const ctx={form,$,fields:{permission:{checked:true}},photos:[{name:'car.jpg'}],main:0,busy:false,document:{createElement:node},FormData:class {constructor(form){this.form=form}*[Symbol.iterator](){yield* Object.entries({brand:'Volkswagen',model:'Golf 7',owner_id:'self'})}append(){}},confirm:()=>{confirmed++;return true},compress:async()=>{compressed++;return {type:'image/jpeg'}},api:async(path,options)=>{calls.push(path);if(stage==='preflight'||path==='/api/admin/import-car')throw Object.assign(Error('duplicate'),{code:'DUPLICATE_LISTING',duplicate:car});return {ok:true}}};
+ vm.runInNewContext(script,ctx);
+ await form.onsubmit({preventDefault(){}});
+ assert.match($('as-import-status').textContent,/Shpallja ekziston tashmë/);
+ assert.equal($('as-import-status').attributes['data-duplicate'],'');
+ assert.equal($('as-import-submit').disabled,false);
+ assert.equal(ctx.busy,false);
+ const card=$('as-import-link').children[0];
+ assert.equal(card.children[0].textContent,'Volkswagen Golf 7');
+ assert.match(card.children[1].textContent,/125\.413 km/);
+ assert.equal(card.children[2].children.at(-1).dataset.editCar,match.id);
+ if(car.status==='active'&&car.public_path.startsWith('/vetura/'))assert.equal(card.children[2].children[0].href,car.public_path);else assert.equal(card.children[2].children.length,1);
+ assert.equal(calls[0],'/api/admin/import-car/check-duplicate');
+ assert.equal(confirmed,stage==='preflight'?0:1);
+ assert.equal(compressed,stage==='preflight'?0:1);
+ assert.equal(calls.length,stage==='preflight'?1:2);
+}
+await scenario('preflight');await scenario('upload');await scenario('preflight',{...match,status:'sold',public_path:null});await scenario('preflight',{...match,public_path:'javascript:alert(1)'});
+console.log('PASS admin duplicate UI: preflight before confirmation/compression, existing details and edit action, upload rejection, sold status and safe links; preserves form');
