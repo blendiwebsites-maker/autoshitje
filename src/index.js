@@ -84,6 +84,27 @@ const duplicateText=v=>String(v??'').trim().toLowerCase().replace(/š/g,'s').rep
 const duplicateTextSQL=col=>[' ','-','.',"char(9)","char(10)","char(13)"].reduce((expr,x)=>"replace("+expr+","+(x.startsWith('char(')?x:"'"+x+"'")+",'')","lower(replace(replace(COALESCE("+col+",''),'Š','s'),'š','s'))");
 const duplicateBrand=v=>{const n=duplicateText(v);return n==='vw'?'volkswagen':n==='mercedesbenz'?'mercedes':n};
 const duplicateBrandSQL=col=>{const n=duplicateTextSQL(col);return "(CASE "+n+" WHEN 'vw' THEN 'volkswagen' WHEN 'mercedesbenz' THEN 'mercedes' ELSE "+n+" END)"};
+// Search-only normalization. Never rewrite stored vehicle titles or duplicate checks.
+const filterBrandAliases={vw:'Volkswagen',volkswagen:'Volkswagen',mercedes:'Mercedes',mercedesbenz:'Mercedes',benz:'Mercedes',landrover:'Land Rover',rangerover:'Land Rover',skoda:'Skoda',citroen:'Citroën',bmw:'BMW',audi:'Audi'};
+const filterWords=v=>String(v??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim().replace(/ +/g,' ');
+const filterBrandKey=v=>filterWords(v).replace(/ /g,'');
+const filterBrandLabel=v=>Object.hasOwn(filterBrandAliases,filterBrandKey(v))?filterBrandAliases[filterBrandKey(v)]:String(v??'').trim();
+const filterBrandValue=v=>filterBrandKey(filterBrandLabel(v));
+const filterNormalizedSQL=col=>[['Š','s'],['š','s'],['Ë','e'],['ë','e'],['É','e'],['é','e'],['Ç','c'],['ç','c']].reduce((expr,[from,to])=>"replace("+expr+",'"+from+"','"+to+"')","lower(COALESCE("+col+",''))");
+const filterModelSQL=col=>['-','/','_','.',',','(',')',"'","char(9)","char(10)","char(13)"].reduce((expr,x)=>"replace("+expr+","+(x.startsWith('char(')?x:x==="'"?"char(39)":"'"+x+"'")+",' ')"," "+filterNormalizedSQL(col));
+const filterBrandSQL=col=>{const n=[' ','-','.',"char(9)"].reduce((expr,x)=>"replace("+expr+","+(x.startsWith('char(')?x:"'"+x+"'")+",'')",filterNormalizedSQL(col));return "(CASE "+n+" WHEN 'vw' THEN 'volkswagen' WHEN 'mercedesbenz' THEN 'mercedes' WHEN 'benz' THEN 'mercedes' WHEN 'rangerover' THEN 'landrover' ELSE "+n+" END)"};
+function filterModelCondition(value,brand){
+ const v=filterWords(value);if(!v)return {sql:'1=0',args:[]};
+ const raw=filterModelSQL('c.model');const model="(' '||trim(replace(replace(replace("+raw+",'  ',' '),'  ',' '),'  ',' '))||' ')";
+ const phrases=[v];const compact=v.replace(/ /g,'');if(compact!==v)phrases.push(compact);
+ // The common family code can be followed by a trim/engine suffix, but not another digit.
+ const conditions=[],args=[];
+ for(const phrase of [...new Set(phrases)]){conditions.push("instr("+model+",?)>0");args.push(' '+phrase+' ');if(/^[a-z]+[0-9]+$/.test(phrase)){conditions.push(model+" GLOB ?");args.push('* '+phrase+'[a-z]*')}}
+ const series=v.match(/^(?:seria|series) ([1-7])$/);
+ if(filterBrandValue(brand)==='bmw'&&series){conditions.push(model+" GLOB ?",model+" GLOB ?");args.push('* '+series[1]+'[0-9][0-9]*','* m'+series[1]+' *')}
+ if(filterBrandValue(brand)==='mercedes'&&/^[abces] class$/.test(v)){const letter=v[0];conditions.push(model+" GLOB ?",model+" GLOB ?");args.push('* '+letter+'[0-9][0-9][0-9]*','* '+letter+' clas *')}
+ return {sql:'('+conditions.join(' OR ')+')',args};
+}
 const phoneDigitsSQL=col=>[' ','+','-','(',')','.',"char(9)"].reduce((expr,x)=>"replace("+expr+","+(x.startsWith('char(')?x:"'"+x+"'")+",'')","COALESCE("+col+",'')");
 const localPhone=n=>n.startsWith('00383')?n.slice(5).replace(/^0/,''):n.startsWith('383')&&n.length>=11?n.slice(3).replace(/^0/,''):n.startsWith('0')&&n.length===9?n.slice(1):n;
 const duplicatePhone=v=>localPhone(String(v??'').replace(/\D/g,''));
@@ -273,7 +294,7 @@ function promotionCatalogResponse(row){
 }
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'public-load-speed-2026-12-19'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'filters-route-speed-2026-12-19'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -574,7 +595,9 @@ if(p==='/api/account/delete-request'&&method==='POST'){
 }
 if(p==='/api/favorites'&&method==='GET'){
  const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);
- await favoritesSchema(env.DB);await dealerVerificationSchema(env.DB);
+ await favoritesSchema(env.DB);
+ if(url.searchParams.get('idsOnly')==='1'){const r=await env.DB.prepare("SELECT c.id FROM as_favorites f JOIN as_cars c ON c.id=f.car_id WHERE f.user_id=? AND c.status='active'").bind(u.id).all();return out({ids:(r.results||[]).map(x=>x.id)})}
+ await dealerVerificationSchema(env.DB);
  const r=await env.DB.prepare("SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin,"+dealerVerifiedSQL+" AS dealer_verified FROM as_favorites f JOIN as_cars c ON c.id=f.car_id JOIN as_users u ON u.id=c.user_id WHERE f.user_id=? AND c.status='active' ORDER BY c.created_at DESC,c.id DESC").bind(u.id).all();const cars=(await attachPhotos(r.results||[])).map(safeCar);return out({ids:cars.map(x=>x.id),cars});
 }
 if(p==='/api/favorites'&&method==='POST'){
@@ -687,6 +710,23 @@ if(p==='/api/dealers'&&method==='GET'){
  const r=await env.DB.prepare(sql).bind(q,q,q,city,city).all();return out({dealers:r.results||[]});
 }
 function attachPhotos(rows){return attachPublicPhotos(env.DB,rows)}
+// Inventory filter options: only distinct public active makes/model labels, no private data.
+if(p==='/api/car-filters'&&method==='GET'){
+ const result=await env.DB.prepare("SELECT DISTINCT brand,model FROM as_cars WHERE status='active' ORDER BY brand COLLATE NOCASE,model COLLATE NOCASE").all();
+ const groups=new Map();
+ for(const row of result.results||[]){const brand=filterBrandLabel(row.brand),key=filterBrandValue(brand),model=String(row.model||'').trim();if(!key)continue;if(!groups.has(key))groups.set(key,{brand,models:new Set()});if(model)groups.get(key).models.add(model)}
+ return out({brands:[...groups.values()].map(({brand,models})=>({brand,models:[...models]}))});
+}
+const similarMatch=p.match(/^\/api\/cars\/([0-9a-f-]{36})\/similar$/);
+if(similarMatch&&method==='GET'){
+ const car=await env.DB.prepare("SELECT id,brand,model,price,year FROM as_cars WHERE id=? AND status IN ('active','sold')").bind(similarMatch[1]).first();if(!car)return out({cars:[]});
+ const words=filterWords(car.model).split(' '),family=words[0]==='golf'&&/^[2-8]$/.test(words[1]||'')?words.slice(0,2).join(' '):words[0];
+ const model=filterModelCondition(family,car.brand);
+ await dealerVerificationSchema(env.DB);
+ const query="SELECT c.id,c.brand,c.model,c.year,c.km,c.price,c.city,c.fuel,c.gear,c.category,c.customs,c.photo_key,c.created_at,c.status,c.pinned,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin,"+dealerVerifiedSQL+" AS dealer_verified,(SELECT photo_key FROM as_car_photos WHERE car_id=c.id ORDER BY position,created_at LIMIT 1) AS first_photo FROM as_cars c JOIN as_users u ON c.user_id=u.id WHERE c.status='active' AND c.id<>? AND "+filterBrandSQL('c.brand')+"=? ORDER BY CASE WHEN "+model.sql+" THEN 0 ELSE 1 END,abs(c.price-?),abs(c.year-?),c.created_at DESC,c.id DESC LIMIT 4";
+ const rows=(await env.DB.prepare(query).bind(car.id,filterBrandValue(car.brand),...model.args,car.price,car.year).all()).results||[];
+ return out({cars:(await withCarPaths(env.DB,rows)).map(r=>compactCar({...r,photos:r.first_photo?[r.first_photo]:r.photo_key?[r.photo_key]:[]}))});
+}
 if(method==='GET'&&p.startsWith('/api/cars/')&&(carUuid.test(p.split('/')[3]||'')||publicCarKey.test(p.split('/')[3]||''))&&p.split('/').length===4){
  const car=await publicCarDetail(env.DB,p.split('/')[3]);if(!car)return out({error:'Vetura nuk u gjet.'},404);
  return out({car});
@@ -695,7 +735,7 @@ if(p==='/api/cars'&&method==='GET'){
  await dealerVerificationSchema(env.DB);
  const compact=url.searchParams.get('compact')==='1';const rawLimit=Number(url.searchParams.get('limit'));const rawOffset=Number(url.searchParams.get('offset'));const limit=Number.isFinite(rawLimit)&&rawLimit>0?Math.min(500,Math.max(1,Math.trunc(rawLimit))):50;const offset=Number.isFinite(rawOffset)&&rawOffset>=0?Math.min(100000,Math.trunc(rawOffset)):0;const columns=compact?'c.id,c.user_id,c.brand,c.model,c.year,c.km,c.price,c.city,c.fuel,c.gear,c.category,c.customs,c.photo_key,c.created_at,c.status,c.pinned,(SELECT photo_key FROM as_car_photos WHERE car_id=c.id ORDER BY position ASC,created_at ASC LIMIT 1) AS first_photo':'c.*';let sql='SELECT '+columns+',u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin,'+dealerVerifiedSQL+' AS dealer_verified FROM as_cars c JOIN as_users u ON c.user_id=u.id WHERE c.status=\'active\'';const args=[];
  const seller=str(url.searchParams.get('seller'),20);if(seller==='autosallon')sql+=" AND u.role='autosallon' AND COALESCE(u.is_admin,0)=0";else if(seller==='privat')sql+=" AND (COALESCE(u.role,'')<>'autosallon' OR COALESCE(u.is_admin,0)<>0)";else if(seller)return out({error:'Lloji i shitësit nuk është i vlefshëm.'},400);
- const dealer=str(url.searchParams.get('dealer'),80);if(dealer){if(!/^[0-9a-f-]{36}$/.test(dealer))return out({error:'Autosallon i pavlefshëm.'},400);sql+=' AND c.user_id=?';args.push(dealer)}const rawIds=url.searchParams.get('ids');if(rawIds!==null){const ids=[...new Set(rawIds.split(',').filter(x=>/^[0-9a-f-]{36}$/.test(x)))].slice(0,48);if(!ids.length)return out({cars:[],hasMore:false,nextOffset:0,total:0});sql+=' AND c.id IN ('+ids.map(()=>'?').join(',')+')';args.push(...ids)}for(const k of ['brand','model','city','fuel','gear','category','customs']){const v=str(url.searchParams.get(k),70);if(v){sql+=` AND lower(c.${k})=lower(?)`;args.push(v)}}const q=str(url.searchParams.get('q'),120);if(q){sql+=" AND instr(lower(c.brand||' '||c.model||' '||c.city),lower(?))>0";args.push(q)}for(const [key,op] of [['minPrice','>='],['maxPrice','<='],['minYear','>='],['maxYear','<='],['minKm','>='],['maxKm','<=']]){const val=url.searchParams.get(key);if(val!==null&&val!==''&&Number.isFinite(Number(val))){sql+=' AND c.'+({minPrice:'price',maxPrice:'price',minYear:'year',maxYear:'year',minKm:'km',maxKm:'km'}[key])+op+'?';args.push(Number(val))}}// Run independent listing queries together; count has no photo/verification projections.
+ const dealer=str(url.searchParams.get('dealer'),80);if(dealer){if(!/^[0-9a-f-]{36}$/.test(dealer))return out({error:'Autosallon i pavlefshëm.'},400);sql+=' AND c.user_id=?';args.push(dealer)}const rawIds=url.searchParams.get('ids');if(rawIds!==null){const ids=[...new Set(rawIds.split(',').filter(x=>/^[0-9a-f-]{36}$/.test(x)))].slice(0,48);if(!ids.length)return out({cars:[],hasMore:false,nextOffset:0,total:0});sql+=' AND c.id IN ('+ids.map(()=>'?').join(',')+')';args.push(...ids)}const brand=str(url.searchParams.get('brand'),70),model=str(url.searchParams.get('model'),70);if(brand){sql+=' AND '+filterBrandSQL('c.brand')+'=?';args.push(filterBrandValue(brand))}if(model){const filter=filterModelCondition(model,brand);sql+=' AND '+filter.sql;args.push(...filter.args)}for(const k of ['city','fuel','gear','category','customs']){const v=str(url.searchParams.get(k),70);if(v){sql+=` AND lower(c.${k})=lower(?)`;args.push(v)}}const q=str(url.searchParams.get('q'),120);if(q){sql+=" AND instr(lower(c.brand||' '||c.model||' '||c.city),lower(?))>0";args.push(q)}for(const [key,op] of [['minPrice','>='],['maxPrice','<='],['minYear','>='],['maxYear','<='],['minKm','>='],['maxKm','<=']]){const val=url.searchParams.get(key);if(val!==null&&val!==''&&Number.isFinite(Number(val))){sql+=' AND c.'+({minPrice:'price',maxPrice:'price',minYear:'year',maxYear:'year',minKm:'km',maxKm:'km'}[key])+op+'?';args.push(Number(val))}}// Run independent listing queries together; count has no photo/verification projections.
  const filters=sql,argsForFilters=args.slice();const countQuery=env.DB.prepare('SELECT COUNT(*) AS n '+filters.slice(filters.indexOf(' FROM as_cars c JOIN as_users u'))).bind(...argsForFilters);
  const wantPromos=url.searchParams.get('promotions')==='1'&&offset===0&&!dealer&&rawIds===null;
  const promoWork=wantPromos?Promise.resolve().then(()=>env.DB.prepare("SELECT matching.*,p.position AS promotion_position,p.ends_at AS promotion_ends_at FROM ("+filters+") matching JOIN as_admin_promotions p ON p.type='car' AND p.target_id=matching.id WHERE p.enabled=1 AND p.starts_at<=datetime('now') AND p.ends_at>datetime('now') AND NOT EXISTS(SELECT 1 FROM as_admin_suspensions x WHERE x.user_id=matching.user_id) ORDER BY p.position,p.created_at DESC,p.target_id LIMIT 20").bind(...argsForFilters).all()).catch(()=>{console.warn('Sponsored listings unavailable');return {results:[]}}):Promise.resolve({results:[]});
