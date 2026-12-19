@@ -219,9 +219,12 @@ async function dealerVerificationSchema(db){
  await db.prepare('CREATE TABLE IF NOT EXISTS as_dealer_verifications (user_id TEXT PRIMARY KEY, verified_at INTEGER NOT NULL, verified_by TEXT NOT NULL)').run();
 }
 const dealerVerifiedSQL="CASE WHEN u.role='autosallon' AND COALESCE(u.is_admin,0)=0 AND EXISTS(SELECT 1 FROM as_dealer_verifications v WHERE v.user_id=u.id) AND NOT EXISTS(SELECT 1 FROM as_admin_suspensions x WHERE x.user_id=u.id) THEN 1 ELSE 0 END";
+async function favoritesSchema(db){
+ await db.prepare('CREATE TABLE IF NOT EXISTS as_favorites (user_id TEXT NOT NULL REFERENCES as_users(id) ON DELETE CASCADE,car_id TEXT NOT NULL REFERENCES as_cars(id) ON DELETE CASCADE,PRIMARY KEY(user_id,car_id))').run();
+}
 const reportReasons=['fake','sold','incorrect','duplicate','other'];
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname,method=req.method;
-if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'direct-car-detail-2026-12-19'});
+if(p==='/api/health')return out({ok:true,project:'AutoShitje',database:!!env.DB,mode:'accounts-and-listings',photos:!!env.PHOTOS,build:'favorites-recovery-2026-12-19'});
 // Public SEO brand landing pages; only a curated, finite list is indexable.
 const brandPages={'volkswagen':'Volkswagen','mercedes-benz':'Mercedes','bmw':'BMW','audi':'Audi','skoda':'Skoda','toyota':'Toyota','ford':'Ford','opel':'Opel','renault':'Renault','peugeot':'Peugeot','hyundai':'Hyundai','kia':'Kia','seat':'Seat','nissan':'Nissan','honda':'Honda','volvo':'Volvo','fiat':'Fiat','dacia':'Dacia','mazda':'Mazda','tesla':'Tesla','porsche':'Porsche','land-rover':'LandRover','jaguar':'Jaguar'};
 const brandSlug=p.match(/^\/vetura\/marka\/([a-z0-9-]+)$/);
@@ -505,13 +508,14 @@ if(p==='/api/account/delete-request'&&method==='POST'){
  await env.DB.prepare('INSERT OR IGNORE INTO as_deletion_requests (user_id) VALUES (?)').bind(u.id).run();return out({ok:true,message:'Kërkesa u regjistrua.'});
 }
 if(p==='/api/favorites'&&method==='GET'){
- const u=await user(req,env.DB);if(!u)return out({ids:[]});
- const r=await env.DB.prepare("SELECT c.*,seller.name AS seller,seller.role AS seller_role,seller.is_admin AS seller_is_admin FROM as_favorites f JOIN as_cars c ON c.id=f.car_id JOIN as_users seller ON seller.id=c.user_id WHERE f.user_id=? AND c.status='active' ORDER BY c.created_at DESC,c.id DESC").bind(u.id).all();const cars=(await attachPhotos(r.results||[])).map(safeCar);return out({ids:cars.map(x=>x.id),cars});
+ const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);
+ await favoritesSchema(env.DB);await dealerVerificationSchema(env.DB);
+ const r=await env.DB.prepare("SELECT c.*,u.name AS seller,u.role AS seller_role,u.is_admin AS seller_is_admin,"+dealerVerifiedSQL+" AS dealer_verified FROM as_favorites f JOIN as_cars c ON c.id=f.car_id JOIN as_users u ON u.id=c.user_id WHERE f.user_id=? AND c.status='active' ORDER BY c.created_at DESC,c.id DESC").bind(u.id).all();const cars=(await attachPhotos(r.results||[])).map(safeCar);return out({ids:cars.map(x=>x.id),cars});
 }
 if(p==='/api/favorites'&&method==='POST'){
  const u=await user(req,env.DB);if(!u)return out({error:'Kyçu së pari.'},401);const b=await body(req);
  if(!/^[0-9a-f-]{36}$/.test(String(b?.carId||'')))return out({error:'Vetura nuk është valide.'},400);
- if(typeof b.saved!=='boolean')return out({error:'Veprim i pavlefshëm.'},400);if(b.saved){const active=await env.DB.prepare("SELECT id FROM as_cars WHERE id=? AND status='active'").bind(b.carId).first();if(!active)return out({error:'Vetura nuk është më aktive.'},404);await env.DB.prepare("INSERT OR IGNORE INTO as_favorites (user_id,car_id) SELECT ?,id FROM as_cars WHERE id=? AND status='active'").bind(u.id,b.carId).run();}
+ if(typeof b.saved!=='boolean')return out({error:'Veprim i pavlefshëm.'},400);await favoritesSchema(env.DB);if(b.saved){const active=await env.DB.prepare("SELECT id FROM as_cars WHERE id=? AND status='active'").bind(b.carId).first();if(!active)return out({error:'Vetura nuk është më aktive.'},404);await env.DB.prepare("INSERT OR IGNORE INTO as_favorites (user_id,car_id) SELECT ?,id FROM as_cars WHERE id=? AND status='active'").bind(u.id,b.carId).run();}
  else await env.DB.prepare('DELETE FROM as_favorites WHERE user_id=? AND car_id=?').bind(u.id,b.carId).run();return out({ok:true});
 }
 // Buyer follows: stored per account; no private buyer information exposed to dealers.
